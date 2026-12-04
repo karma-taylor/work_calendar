@@ -64,6 +64,10 @@
 | `apply_schedule_patch` | `PATCH /schedule` | 必须传入 `userConfirmed: true`、`expectedRevision` 与 `old` 断言 |
 | `preview_project_mutation` | `POST /` (`action: "preview"`) | 预检新建、修改或删除工单 |
 | `apply_project_mutation` | `POST /` (`create_project` / `update_project` / `delete_projects`) | 必须传入 `userConfirmed: true` 与 `expectedRevision`；删除须提供非空 `deleteProjectIds` |
+| `find_available_staff` | 只读聚合（基于 `read`） | 按日期、工种、公司筛选无冲突候选人，按窗口内已排人天升序推荐 |
+| `summarize_workload` | 只读聚合（基于 `read`） | 汇总人天、工种/公司利用率、空工单、缺管理覆盖日期与连续排班预警 |
+
+> 更新 MCP 代码后，在 WorkBuddy 中重启客户端或刷新 `work-calendar` 连接器，即可看到工具数更新为 **`8/8 个工具已启用`**；同步重新导入最新的 `SKILL.md`。
 
 ## 五、30 秒联调演示剧本（Staging 虚构数据）
 
@@ -74,8 +78,29 @@
 3. **合法改派 + 人工确认 + 双端同步**：输入：“把 `<化名A>` `<某日>` 的班换成 `<当天空闲的化名C>`”。
    - 预期：预览通过 → WorkBuddy 输出变更摘要（含 `shift_id`、变更前后和 `expectedRevision`）并等待确认 → 回复“确认执行”后调用 `apply_schedule_patch(userConfirmed: true)` → 刷新网页日历即可看到班次已实时更新。
 4. **并发保护演示（可选）**：在网页端修改同一工单后再让 WorkBuddy 提交旧预览，预期触发 `409 REVISION_MISMATCH`，WorkBuddy 提示刷新重读且不自动覆盖。
+5. **智能找人与负荷汇总**：
+   - 输入：“帮我找一下 `<某天>` 空闲、本月排班最少的电工，并给出前 3 位推荐。”（触发 `find_available_staff`）
+   - 输入：“汇总一下本周各工种和各公司的人天占用，检查有没有缺管理人员覆盖的工单或连续排班超过 6 天的人员。”（触发 `summarize_workload`）
 
-## 六、安全边界与企业版 v2 演进
+## 六、WorkBuddy 定时任务：每日排班早报与巡检
+
+利用 WorkBuddy 左侧菜单的 **「定时任务」**，无需额外部署后端即可开启主动排班值守：
+
+1. 在 WorkBuddy 左侧点击 **「定时任务」** → **「新建定时任务」**。
+2. 频率设为 **每天 08:30**（工作日或每日），确认已启用 `work-calendar` 连接器。
+3. 任务指令可直接复制下面模板：
+
+```text
+请使用 work-calendar 技能与 MCP 工具，为我生成今日及未来 7 天的排班巡检早报（只读查询，不要做任何写入修改）：
+1. 调用 summarize_workload 统计今天起未来 7 天（含今天）的整体排班概览、各工种与各公司人天占用。
+2. 重点列出三类风险：
+   - 无人员分配的空工单；
+   - 有工人排班但缺少管理人员覆盖的工单及具体日期；
+   - 连续排班达到 6 天及以上的高负荷人员预警。
+3. 仅使用系统化名与匿名 staff- ID 输出简洁早报，如发现风险，顺手用 find_available_staff 为对应日期推荐 2 位负荷最轻的空闲候补人员。
+```
+
+## 七、安全边界与企业版 v2 演进
 
 - **零密钥回显**：`mcp/work-calendar-mcp/client.mjs` 对异常与错误体做脱敏处理，绝不把 `WORK_CALENDAR_API_KEY` 暴露给对话上下文。
 - **双重确认门禁**：除 `SKILL.md` 约束外，MCP 工具层对所有写操作强制校验 `userConfirmed === true`，未确认请求在本地直接拦截，不发往服务端。

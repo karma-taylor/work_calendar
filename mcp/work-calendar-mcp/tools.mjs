@@ -1,8 +1,17 @@
+import {
+  findAvailableStaff,
+  isRangeWithinLimit,
+  monthBounds,
+  summarizeWorkload,
+} from './analytics.mjs'
+
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/
 const STAFF_ID_PATTERN = /^staff-[A-Za-z0-9_-]{1,64}$/
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
 const PATCH_ACTIONS = new Set(['replace_assignee', 'update_window', 'cancel_shift'])
 const PROJECT_MUTATIONS = new Set(['create_project', 'update_project', 'delete_projects'])
+const KNOWN_SOURCES = new Set(['江都', '省建', '科林', 'CSI'])
+const GROUP_BY_OPTIONS = new Set(['trade', 'company', 'both'])
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -337,6 +346,76 @@ export const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: 'find_available_staff',
+    description:
+      'Find conflict-free pseudonymous staff for a target date range, optionally filtered by role, tradeTag, or sourceSheet, sorted from lowest to highest scheduled person-days in the workload window.',
+    inputSchema: {
+      type: 'object',
+      required: ['start', 'end'],
+      properties: {
+        start: { type: 'string', description: 'Target inclusive start date (YYYY-MM-DD).' },
+        end: { type: 'string', description: 'Target inclusive end date (YYYY-MM-DD).' },
+        role: {
+          type: 'string',
+          enum: ['worker', 'manager'],
+          description: 'Staff role to search. Defaults to worker.',
+        },
+        tradeTag: {
+          type: 'string',
+          description: 'Optional exact trade tag filter (e.g. 电工, 焊工).',
+        },
+        sourceSheet: {
+          type: 'string',
+          enum: ['江都', '省建', '科林', 'CSI'],
+          description: 'Optional company/source filter.',
+        },
+        excludePersonIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional anonymous staff- IDs to exclude (e.g. the current assignee).',
+        },
+        workloadStart: {
+          type: 'string',
+          description: 'Optional workload ranking window start (YYYY-MM-DD). Defaults to month start of start.',
+        },
+        workloadEnd: {
+          type: 'string',
+          description: 'Optional workload ranking window end (YYYY-MM-DD). Defaults to month end of start.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: 'Maximum number of available candidates to return (default 10).',
+        },
+      },
+    },
+  },
+  {
+    name: 'summarize_workload',
+    description:
+      'Summarize planned person-days, staff utilization by trade/company, busiest staff, unassigned projects, manager coverage gaps, and consecutive-day overload alerts for a date range.',
+    inputSchema: {
+      type: 'object',
+      required: ['start', 'end'],
+      properties: {
+        start: { type: 'string', description: 'Inclusive start date (YYYY-MM-DD).' },
+        end: { type: 'string', description: 'Inclusive end date (YYYY-MM-DD).' },
+        groupBy: {
+          type: 'string',
+          enum: ['trade', 'company', 'both'],
+          description: 'Grouping dimensions to include. Defaults to both.',
+        },
+        consecutiveAlertDays: {
+          type: 'integer',
+          minimum: 2,
+          maximum: 31,
+          description: 'Consecutive scheduled days threshold for overload alerts (default 6).',
+        },
+      },
+    },
+  },
 ]
 
 export async function executeTool(name, args, client) {
@@ -439,6 +518,129 @@ export async function executeTool(name, args, client) {
         project: input.project,
         deleteProjectIds: input.deleteProjectIds,
       })
+    }
+
+    case 'find_available_staff': {
+      if (
+        !isValidDate(input.start) ||
+        !isValidDate(input.end) ||
+        input.start > input.end ||
+        !isRangeWithinLimit(input.start, input.end)
+      ) {
+        return localError(
+          'INVALID_SCOPE',
+          'start and end must be valid YYYY-MM-DD dates with start <= end (at most 366 days).',
+        )
+      }
+      const role = input.role === undefined ? 'worker' : input.role
+      if (role !== 'worker' && role !== 'manager') {
+        return localError('INVALID_SCOPE', 'role must be worker or manager.')
+      }
+      let tradeTag = null
+      if (input.tradeTag !== undefined) {
+        if (typeof input.tradeTag !== 'string' || !input.tradeTag.trim() || input.tradeTag.length > 64) {
+          return localError('INVALID_SCOPE', 'tradeTag must be a non-empty string up to 64 chars.')
+        }
+        tradeTag = input.tradeTag.trim()
+      }
+      let sourceSheet = null
+      if (input.sourceSheet !== undefined) {
+        if (typeof input.sourceSheet !== 'string' || !KNOWN_SOURCES.has(input.sourceSheet)) {
+          return localError('INVALID_SCOPE', 'sourceSheet must be one of 江都, 省建, 科林, CSI.')
+        }
+        sourceSheet = input.sourceSheet
+      }
+      const excludePersonIds = input.excludePersonIds === undefined ? [] : input.excludePersonIds
+      if (
+        !Array.isArray(excludePersonIds) ||
+        excludePersonIds.some((id) => typeof id !== 'string' || !STAFF_ID_PATTERN.test(id))
+      ) {
+        return localError('INVALID_SCOPE', 'excludePersonIds must be an array of anonymous staff- IDs.')
+      }
+      const defaultMonth = monthBounds(input.start)
+      let workloadStart = defaultMonth.start
+      let workloadEnd = defaultMonth.end
+      if (input.workloadStart !== undefined || input.workloadEnd !== undefined) {
+        if (
+          !isValidDate(input.workloadStart) ||
+          !isValidDate(input.workloadEnd) ||
+          input.workloadStart > input.workloadEnd ||
+          !isRangeWithinLimit(input.workloadStart, input.workloadEnd)
+        ) {
+          return localError(
+            'INVALID_SCOPE',
+            'workloadStart and workloadEnd must both be valid YYYY-MM-DD dates (at most 366 days).',
+          )
+        }
+        workloadStart = input.workloadStart
+        workloadEnd = input.workloadEnd
+      }
+      const limit = input.limit === undefined ? 10 : input.limit
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+        return localError('INVALID_SCOPE', 'limit must be an integer between 1 and 50.')
+      }
+
+      const fetchStart = input.start < workloadStart ? input.start : workloadStart
+      const fetchEnd = input.end > workloadEnd ? input.end : workloadEnd
+      const response = await client.readWorkspace({ start: fetchStart, end: fetchEnd })
+      if (!response.ok) return response
+
+      return {
+        ok: true,
+        status: response.status,
+        data: findAvailableStaff(response.data, {
+          start: input.start,
+          end: input.end,
+          role,
+          tradeTag,
+          sourceSheet,
+          excludePersonIds,
+          workloadStart,
+          workloadEnd,
+          limit,
+        }),
+      }
+    }
+
+    case 'summarize_workload': {
+      if (
+        !isValidDate(input.start) ||
+        !isValidDate(input.end) ||
+        input.start > input.end ||
+        !isRangeWithinLimit(input.start, input.end)
+      ) {
+        return localError(
+          'INVALID_SCOPE',
+          'start and end must be valid YYYY-MM-DD dates with start <= end (at most 366 days).',
+        )
+      }
+      const groupBy = input.groupBy === undefined ? 'both' : input.groupBy
+      if (typeof groupBy !== 'string' || !GROUP_BY_OPTIONS.has(groupBy)) {
+        return localError('INVALID_SCOPE', 'groupBy must be trade, company, or both.')
+      }
+      const consecutiveAlertDays =
+        input.consecutiveAlertDays === undefined ? 6 : input.consecutiveAlertDays
+      if (
+        !Number.isInteger(consecutiveAlertDays) ||
+        consecutiveAlertDays < 2 ||
+        consecutiveAlertDays > 31
+      ) {
+        return localError('INVALID_SCOPE', 'consecutiveAlertDays must be an integer between 2 and 31.')
+      }
+
+      const response = await client.readWorkspace({ start: input.start, end: input.end })
+      if (!response.ok) return response
+
+      return {
+        ok: true,
+        status: response.status,
+        data: summarizeWorkload(response.data, {
+          start: input.start,
+          end: input.end,
+          groupBy,
+          consecutiveAlertDays,
+        }),
+      }
     }
 
     default:

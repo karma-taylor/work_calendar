@@ -12,6 +12,7 @@ description: 通过受控 MCP 连接器查询和调整工程项目排班（查�
 1. **隐私最小化**：只允许使用系统内的化名和匿名 `staff-` ID。严禁读取、索要、复述或写入真实姓名、身份证号、手机号、邮箱、原始 Excel 内容及任何 API Key。
 2. **先读后写、范围优先**：
    - 修改既有班次（改派、调整日期、取消班次）前，先确定相关人员 `staff-` ID 与日期范围，优先调用 `read_schedule` 获取最小范围班次和最新 `revision`；需要查项目全貌或按化名反查 `staff-` ID 时调用 `read_workspace`（尽量传入 `start`/`end` 或 `projectId` 缩小范围）。
+   - 当用户需要“找空闲人员顶班 / 找负荷最轻的某工种候选人”时，先调用 `find_available_staff` 筛选无冲突候选人；当用户需要“周报 / 月报 / 人天统计 / 缺口巡检 / 每日早报”时，调用 `summarize_workload`。
    - 所有写入必须先调用 `preview_schedule_patch` 或 `preview_project_mutation` 通过服务端校验。
 3. **强制二次确认**：
    - 未向用户展示变更摘要（Draft）并获得明确确认前，**严禁**调用 `apply_schedule_patch` 或 `apply_project_mutation`，且 `userConfirmed` 只能在用户明确确认后才设为 `true`。
@@ -39,6 +40,8 @@ description: 通过受控 MCP 连接器查询和调整工程项目排班（查�
 
 - 遇到相对时间（“今天”“明天”“本周五”“下周三”），先结合当前日期换算为明确的 `YYYY-MM-DD`，并在回复与 Draft 中写明具体日期。
 - 识别“换人/顶班/改派”→ `replace_assignee`；“改日期/提前/顺延”→ `update_window`；“取消/撤掉某天班次”→ `cancel_shift`；“新建工单/加排班”→ `create_project` 或 `update_project`；“删工单”→ `delete_projects`。
+- 识别“谁有空/帮我找个空闲电工顶班/找排班最少的人”→ 先调 `find_available_staff` 按负荷从低到高给出候选，再按用户选定或明确指令进入预览确认流程。
+- 识别“排班统计/人天汇总/排班早报/巡检缺口/超负荷预警”→ 调 `summarize_workload` 输出结构化摘要与风险项（只读，不写入）。
 - 若用户提到的化名对应多位人员，列出各位的“化名 + 来源公司（如江都/省建/科林/CSI）+ 工种 + 匿名 ID”，让用户指定后再继续。
 - 若用户请求给当天已有排班/满负荷人员额外加班，先读取其当天安排并明确提示负荷与冲突风险，不直接发起写入。
 <!-- skillopt:editable:end:skillopt-intent-guidance -->
@@ -65,7 +68,10 @@ description: 通过受控 MCP 连接器查询和调整工程项目排班（查�
 2. **重名消歧**
    - 用户：“把张华强调到李文博名下”
    - 动作：发现“张华强”在两家公司各有记录 → 停止后续写入，列出两个来源公司与工种请用户指定。
-3. **版本过期恢复**
+3. **智能找人顶班**
+   - 用户：“明天缺一名电工，帮我找一个没冲突、本月排班最少的顶上员工甲的班”
+   - 动作：换算明天日期 → 调 `find_available_staff(tradeTag: "电工")` 选出负荷最轻的无冲突候选人 → 调 `read_schedule` 拿到员工甲班次 → 调 `preview_schedule_patch` → 展示推荐理由与变更 Draft 等用户确认后再写入。
+4. **版本过期恢复**
    - 场景：确认写入后服务端返回 `REVISION_MISMATCH`
    - 回复：提示“排班数据刚刚已在其他端更新，本次修改未写入；是否需要我重新读取最新排班并重新预览？”（绝不自动重试写入）。
 <!-- skillopt:editable:end:skillopt-examples -->

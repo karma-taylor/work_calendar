@@ -108,8 +108,79 @@ const server = http.createServer(async (req, res) => {
       res.statusCode = 200
       res.end(
         JSON.stringify({
-          projects: [],
-          staff: { managers: [], workers: [{ id: 'staff-worker-018', name: '员工甲', sourceSheet: '科林', tradeTag: '电工' }] },
+          projects: [
+            {
+              id: 'proj-alpha',
+              name: '一号站房改造',
+              startDate: '2026-08-25',
+              endDate: '2026-08-30',
+              assignments: [
+                {
+                  id: 'shift-mgr-1',
+                  personId: 'staff-mgr-001',
+                  role: 'manager',
+                  trade: '',
+                  segmentStart: '2026-08-25',
+                  segmentEnd: '2026-08-27',
+                  note: '',
+                },
+                {
+                  id: 'shift-7b6d',
+                  personId: 'staff-worker-018',
+                  role: 'worker',
+                  trade: '电工',
+                  segmentStart: '2026-08-25',
+                  segmentEnd: '2026-08-30',
+                  note: '',
+                },
+              ],
+            },
+            {
+              id: 'proj-beta',
+              name: '二号配电检修',
+              startDate: '2026-08-20',
+              endDate: '2026-08-22',
+              assignments: [
+                {
+                  id: 'shift-mgr-2',
+                  personId: 'staff-mgr-002',
+                  role: 'manager',
+                  trade: '',
+                  segmentStart: '2026-08-20',
+                  segmentEnd: '2026-08-22',
+                  note: '',
+                },
+                {
+                  id: 'shift-beta-w1',
+                  personId: 'staff-worker-042',
+                  role: 'worker',
+                  trade: '电工',
+                  segmentStart: '2026-08-20',
+                  segmentEnd: '2026-08-22',
+                  note: '',
+                },
+              ],
+            },
+            {
+              id: 'proj-empty',
+              name: '待排班勘查工单',
+              startDate: '2026-08-26',
+              endDate: '2026-08-27',
+              assignments: [],
+            },
+          ],
+          staff: {
+            managers: [
+              { id: 'staff-mgr-001', name: '管理甲', sourceSheet: 'CSI', tradeTag: '项目经理' },
+              { id: 'staff-mgr-002', name: '管理乙', sourceSheet: '江都', tradeTag: '施工主管' },
+            ],
+            workers: [
+              { id: 'staff-worker-018', name: '员工甲', sourceSheet: '科林', tradeTag: '电工' },
+              { id: 'staff-worker-042', name: '员工乙', sourceSheet: '科林', tradeTag: '电工' },
+              { id: 'staff-worker-055', name: '员工丙', sourceSheet: '省建', tradeTag: '电工' },
+              { id: 'staff-worker-060', name: '员工丁', sourceSheet: '科林', tradeTag: '焊工' },
+            ],
+          },
           revision: '2026-08-24T10:01:24.382Z',
           staffRevision: '2026-08-24T09:00:00.000Z',
           capabilities: { role: 'scheduler', canSchedule: true, canManageRoster: false, canViewMetrics: false },
@@ -204,6 +275,8 @@ try {
     'apply_schedule_patch',
     'preview_project_mutation',
     'apply_project_mutation',
+    'find_available_staff',
+    'summarize_workload',
   ])
 
   // 2. Read tools & headers
@@ -284,6 +357,17 @@ try {
   assert.equal(emptyDeleteProject.result.isError, true)
   assert.equal(parseToolPayload(emptyDeleteProject).error, 'INVALID_DELETE_REQUEST')
 
+  const invalidSourceFilter = await callRpc('tools/call', {
+    name: 'find_available_staff',
+    arguments: {
+      start: '2026-08-25',
+      end: '2026-08-25',
+      sourceSheet: '未知公司',
+    },
+  })
+  assert.equal(invalidSourceFilter.result.isError, true)
+  assert.equal(parseToolPayload(invalidSourceFilter).error, 'INVALID_SCOPE')
+
   assert.equal(requests.length, countBeforeGuardrails, 'Local guardrails must block requests before network calls')
 
   // 4. Preview conflict, secret redaction, confirmed patch, and revision mismatch
@@ -339,17 +423,93 @@ try {
   assert.equal(stalePayload.error, 'REVISION_MISMATCH')
   assert.equal(stalePayload.revision, '2026-08-24T10:05:00.000Z')
 
+  // 4b. Smart candidate search & workload summary / risk inspection
+  const availResp = await callRpc('tools/call', {
+    name: 'find_available_staff',
+    arguments: {
+      start: '2026-08-25',
+      end: '2026-08-25',
+      tradeTag: '电工',
+    },
+  })
+  assert.equal(availResp.result.isError, false)
+  const availData = parseToolPayload(availResp).data
+  assert.equal(availData.summary.matchedStaffCount, 3)
+  assert.equal(availData.summary.availableCount, 2)
+  assert.equal(availData.summary.busyCount, 1)
+  assert.deepEqual(
+    availData.available.map((person) => [person.id, person.scheduledDaysInWindow]),
+    [
+      ['staff-worker-055', 0],
+      ['staff-worker-042', 3],
+    ],
+  )
+  assert.equal(availData.busyPreview[0].id, 'staff-worker-018')
+  assert.equal(availData.busyPreview[0].conflicts[0].projectId, 'proj-alpha')
+
+  const companyAvailResp = await callRpc('tools/call', {
+    name: 'find_available_staff',
+    arguments: {
+      start: '2026-08-25',
+      end: '2026-08-25',
+      tradeTag: '电工',
+      sourceSheet: '科林',
+    },
+  })
+  assert.equal(companyAvailResp.result.isError, false)
+  assert.deepEqual(
+    parseToolPayload(companyAvailResp).data.available.map((person) => person.id),
+    ['staff-worker-042'],
+  )
+
+  const summaryResp = await callRpc('tools/call', {
+    name: 'summarize_workload',
+    arguments: {
+      start: '2026-08-25',
+      end: '2026-08-30',
+      consecutiveAlertDays: 6,
+    },
+  })
+  assert.equal(summaryResp.result.isError, false)
+  const summaryData = parseToolPayload(summaryResp).data
+  assert.equal(summaryData.overview.activeProjectsCount, 2)
+  assert.equal(summaryData.overview.totalPlannedPersonDays, 9)
+  assert.equal(summaryData.overview.scheduledStaffCount, 2)
+  assert.equal(summaryData.overview.idleStaffCount, 4)
+  assert.deepEqual(
+    summaryData.risks.unassignedProjects.map((item) => item.projectId),
+    ['proj-empty'],
+  )
+  assert.equal(summaryData.risks.managerCoverageGaps.length, 1)
+  assert.equal(summaryData.risks.managerCoverageGaps[0].projectId, 'proj-alpha')
+  assert.equal(summaryData.risks.managerCoverageGaps[0].missingManagerDaysCount, 3)
+  assert.deepEqual(summaryData.risks.managerCoverageGaps[0].sampleMissingDates, [
+    '2026-08-28',
+    '2026-08-29',
+    '2026-08-30',
+  ])
+  assert.equal(summaryData.risks.consecutiveOverloadAlerts.length, 1)
+  assert.equal(summaryData.risks.consecutiveOverloadAlerts[0].id, 'staff-worker-018')
+  assert.equal(summaryData.risks.consecutiveOverloadAlerts[0].maxConsecutiveDays, 6)
+  assert.ok(summaryData.byTrade.some((row) => row.tradeTag === '电工' && row.scheduledPersonDays === 6))
+  assert.ok(summaryData.byCompany.some((row) => row.sourceSheet === 'CSI' && row.scheduledPersonDays === 3))
+
   // 5. WorkBuddy SKILL.md & mcp.example.json contracts
   const skillContent = readFileSync(SKILL_PATH, 'utf8')
   assert.match(skillContent, /^---\r?\nname: work-calendar\r?\n/)
   for (const blockId of ['skillopt-intent-guidance', 'skillopt-draft-copy', 'skillopt-examples']) {
-    assert.match(skillContent, new RegExp(`<!-- skillopt:editable:start:${blockId} -->`))
-    assert.match(skillContent, new RegExp(`<!-- skillopt:editable:end:${blockId} -->`))
+    const blockMatch = skillContent.match(
+      new RegExp(`<!-- skillopt:editable:start:${blockId} -->([\\s\\S]*?)<!-- skillopt:editable:end:${blockId} -->`),
+    )
+    assert.ok(blockMatch, `Missing editable block ${blockId}`)
+    assert.ok(blockMatch[1].trim().length <= 1800, `Editable block ${blockId} exceeds 1800 chars`)
   }
   assert.match(skillContent, /REVISION_MISMATCH/)
   assert.match(skillContent, /SCHEDULING_CONFLICT/)
   assert.match(skillContent, /userConfirmed/)
   assert.match(skillContent, /deleteProjectIds/)
+  assert.match(skillContent, /find_available_staff/)
+  assert.match(skillContent, /summarize_workload/)
 
   const exampleConfig = JSON.parse(readFileSync(EXAMPLE_CONFIG_PATH, 'utf8'))
   assert.equal(exampleConfig.mcpServers['work-calendar'].command, 'node')
