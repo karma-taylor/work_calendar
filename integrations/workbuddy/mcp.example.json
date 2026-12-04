@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "work-calendar": {
+      "command": "node",
+      "args": [
+        "D:/ai/work-canlendar/mcp/work-calendar-mcp/index.mjs"
+      ],
+      "env": {
+        "WORK_CALENDAR_API_URL": "https://<staging-or-prod-ref>.supabase.co/functions/v1/work-calendar",
+        "WORK_CALENDAR_API_KEY_ID": "<your-key-id>",
+        "WORK_CALENDAR_API_KEY": "<your-secret-api-key>"
+      }
+    }
+  }
+}

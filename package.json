@@ -19,25 +19,33 @@
     "skillopt": "python3 scripts/skillopt_pipeline.py",
     "test:security": "node tests/security-contract.mjs",
     "test:patch": "node tests/schedule-patch-contract.mjs",
-    "test:skill-quality": "node tests/skill-quality-contract.mjs"
+    "test:skill-quality": "node tests/skill-quality-contract.mjs",
+    "test:frontend": "node tests/frontend-domain-contract.mjs",
+    "test:workbuddy-mcp": "node tests/workbuddy-mcp-contract.mjs",
+    "mcp:work-calendar": "node mcp/work-calendar-mcp/index.mjs",
+    "test:database": "node tests/run-database.mjs",
+    "test:database-b2b": "node tests/database-b2b.mjs && node tests/database-b2b-concurrency.mjs",
+    "test:edge-policy": "deno test --no-check tests/edge-policy.test.ts tests/edge-v2-policy.test.ts",
+    "check:edge": "deno check supabase/functions/work-calendar/index.ts"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.104.1",
-    "react": "^19.2.4",
-    "react-dom": "^19.2.4",
-    "xlsx": "^0.18.5"
+    "@supabase/supabase-js": "^2.118.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "xlsx": "file:vendor/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
     "@faker-js/faker": "^10.6.0",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
-    "@vitejs/plugin-react": "^6.0.1",
+    "@vitejs/plugin-react": "^6.1.2",
     "eslint": "^9.39.4",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.5.2",
     "globals": "^17.4.0",
+    "pg": "^8.23.1",
     "tsx": "^4.23.12",
-    "vite": "^8.0.4"
+    "vite": "^8.3.5"
   }
 }

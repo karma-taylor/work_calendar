@@ -1,45 +1,98 @@
-import crypto from 'node:crypto'
-import fs from 'node:fs/promises'
-import path from 'node:path'
+import { createHmac } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 import XLSX from 'xlsx'
 
-const source = path.resolve(process.cwd(), '人员名单.xlsx')
-const backupDir = '/Users/taylorkarma/Documents/ai/work-calendar-private'
-const passphrase = process.env.PSEUDONYM_BACKUP_PASSPHRASE
-if (!passphrase) throw new Error('Set PSEUDONYM_BACKUP_PASSPHRASE before running this one-time migration.')
-const targetSheets = new Set(['江都', '省建', '科林'])
-const isCsi = (name) => ['csi', 'csisheet', 'csi sheet'].includes(String(name).trim().toLowerCase())
-const normalize = (value) => String(value ?? '').trim()
-const surnames = '赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳酆鲍史唐费廉岑薛雷贺倪汤滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵湛汪祁毛禹狄米贝明臧计伏成戴谈宋茅庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜郭梅盛林刁钟徐邱骆高夏蔡田樊胡凌霍虞万支柯管卢莫经房裘缪干解应宗丁宣邓单杭洪包诸左石崔吉龚程嵇邢滑裴陆荣翁荀羊於惠甄魏家封芮羿储靳汲邴糜松井段富巫乌焦巴弓牧隗山谷车侯宓蓬全郗班仰秋仲伊宫宁仇栾暴甘钭厉戎祖武符刘景詹束龙叶幸司韶郜黎蓟薄印宿白怀蒲邰从鄂索咸籍赖卓蔺屠蒙池乔阴郁胥能苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍却璩桑桂濮牛寿通边扈燕冀郏浦尚农温别庄晏柴瞿阎充慕连茹习宦艾鱼容向古易慎戈廖庾终暨居衡步都耿满弘匡国文寇广禄阙东欧殳沃利蔚越夔隆师巩聂晁勾敖融冷訾辛阚那简饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游竺权逯盖益桓公'.split('')
-const givenA = '华明强志宇晨文浩子俊博天嘉安泽瑞德海振凯宁轩远'.split('')
-const givenB = '强宇晨博宁远涵航泽然轩毅涛阳林昊睿彬辰骏翔铭'.split('')
-const encrypt = (buffer) => { const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12); const key = crypto.scryptSync(passphrase, salt, 32); const cipher = crypto.createCipheriv('aes-256-gcm', key, iv); const data = Buffer.concat([cipher.update(buffer), cipher.final()]); return Buffer.concat([Buffer.from('WC1'), salt, iv, cipher.getAuthTag(), data]) }
+const SAFE_SHEET = '__WORK_CALENDAR_SAFE__'
+const TARGET_SHEETS = new Set(['江都', '省建', '科林'])
+const ALIAS_CHARS = [...'青山云川林海星辰松竹兰荷雨雪风月清明安宁远舟长河秋水春华晨曦景和嘉木']
 
-await fs.mkdir(backupDir, { recursive: true, mode: 0o700 })
-const original = await fs.readFile(source)
-const workbook = XLSX.read(original, { type: 'buffer', cellStyles: true })
-const people = []
-for (const sheetName of workbook.SheetNames) {
-  if (!targetSheets.has(sheetName) && !isCsi(sheetName)) continue
-  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, raw: false, defval: '' })
+function fail(message) {
+  process.stderr.write(`${message}\n`)
+  process.exit(1)
+}
+
+const [, , inputArg, outputArg] = process.argv
+if (!inputArg || !outputArg) fail('用法：node scripts/pseudonymize-roster.mjs <原始.xlsx> <新的安全名单.xlsx>')
+const inputPath = resolve(inputArg)
+const outputPath = resolve(outputArg)
+if (inputPath.toLowerCase() === outputPath.toLowerCase()) fail('输出路径不能与原始文件相同。')
+if (!existsSync(inputPath)) fail('找不到输入文件。')
+if (existsSync(outputPath)) fail('输出文件已存在；为防止覆盖，操作已停止。')
+const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+const insideRepo = (path) => {
+  const related = relative(repoRoot, path)
+  return related === '' || (!isAbsolute(related) && related !== '..' && !related.startsWith(`..${sep}`))
+}
+if (insideRepo(inputPath)) fail('原始名单必须保存在仓库外。')
+if (insideRepo(outputPath)) fail('安全名单输出路径必须在仓库外。')
+const secret = process.env.WORK_CALENDAR_ROSTER_KEY || ''
+if (Buffer.byteLength(secret, 'utf8') < 32) fail('WORK_CALENDAR_ROSTER_KEY 必须至少 32 字节。')
+
+const source = XLSX.read(readFileSync(inputPath), { type: 'buffer' })
+const output = XLSX.utils.book_new()
+const sourceIds = new Set()
+const anonymousIds = new Set()
+const aliases = new Set()
+let recordCount = 0
+
+function normalizedSheetName(name) {
+  const normalized = String(name).trim().toLowerCase()
+  if (normalized === 'csi' || normalized === 'csisheet' || normalized === 'csi sheet') return 'CSI'
+  return TARGET_SHEETS.has(name) ? name : null
+}
+
+for (const sourceSheetName of source.SheetNames) {
+  const safeSheetName = normalizedSheetName(sourceSheetName)
+  if (!safeSheetName) continue
+  if (output.SheetNames.includes(safeSheetName)) fail('存在多个 CSI 工作表，无法确定唯一来源。')
+  const rows = XLSX.utils.sheet_to_json(source.Sheets[sourceSheetName], { header: 1, raw: false, defval: '' })
+  const safeRows = [[], [],]
+  safeRows[0][2] = '化名'
+  safeRows[0][4] = '匿名人员ID'
+  safeRows[0][5] = '岗位'
   for (let rowIndex = 2; rowIndex < rows.length; rowIndex += 1) {
-    const name = normalize((rows[rowIndex] || [])[2]); if (!name) continue
-    people.push({ sheetName, row: rowIndex + 1, originalName: name, alias: '', id: `staff-${String(people.length + 1).padStart(3, '0')}` })
+    const sourceId = String(rows[rowIndex]?.[4] || '').trim()
+    const title = String(rows[rowIndex]?.[5] || '').trim()
+    const hasPersonData = Boolean(String(rows[rowIndex]?.[2] || '').trim() || sourceId || title)
+    if (!hasPersonData) continue
+    if (!sourceId) fail(`工作表 ${sourceSheetName} 第 ${rowIndex + 1} 行缺少稳定 E 列 ID。`)
+    if (sourceIds.has(sourceId)) fail(`工作表 ${sourceSheetName} 第 ${rowIndex + 1} 行的稳定 E 列 ID 重复。`)
+    sourceIds.add(sourceId)
+    const digest = createHmac('sha256', secret).update(`work-calendar-roster-v1:${sourceId}`).digest()
+    const anonymousId = `staff-${digest.toString('hex').slice(0, 32)}`
+    const alias = Array.from({ length: 4 }, (_, index) => ALIAS_CHARS[digest[index] % ALIAS_CHARS.length]).join('')
+    if (anonymousIds.has(anonymousId) || aliases.has(alias)) fail('匿名结果发生碰撞，请更换本地密钥后重新生成。')
+    anonymousIds.add(anonymousId)
+    aliases.add(alias)
+    const safeRow = []
+    safeRow[2] = alias
+    safeRow[4] = anonymousId
+    safeRow[5] = title
+    safeRows.push(safeRow)
+    recordCount += 1
   }
+  XLSX.utils.book_append_sheet(output, XLSX.utils.aoa_to_sheet(safeRows), safeSheetName)
 }
-const used = new Set()
-people.forEach((person, index) => { for (let n = index; ; n += 1) { const alias = `${surnames[n % surnames.length]}${givenA[Math.floor(n / surnames.length) % givenA.length]}${givenB[Math.floor(n / (surnames.length * givenA.length)) % givenB.length]}`; if (!used.has(alias)) { used.add(alias); person.alias = alias; break } } })
-const aliases = new Map(people.map((person) => [person.originalName, person.alias]))
-for (const sheetName of workbook.SheetNames) {
-  const sheet = workbook.Sheets[sheetName]
-  for (const address of Object.keys(sheet)) {
-    if (address.startsWith('!') || typeof sheet[address]?.v !== 'string') continue
-    let next = sheet[address].v
-    for (const [realName, alias] of aliases) next = next.replaceAll(realName, alias)
-    if (next !== sheet[address].v) { sheet[address].v = next; sheet[address].w = next }
-  }
+
+if (!recordCount) fail('目标工作表中没有可处理的人员记录。')
+const manifest = XLSX.utils.aoa_to_sheet([
+  ['WORK_CALENDAR_SAFE_ROSTER'],
+  ['version', '1'],
+  ['id_scheme', 'hmac-sha256-v1'],
+  ['record_count', String(recordCount)],
+])
+XLSX.utils.book_append_sheet(output, manifest, SAFE_SHEET)
+output.Workbook = output.Workbook || {}
+output.Workbook.Sheets = output.SheetNames.map((name) => ({ name, Hidden: name === SAFE_SHEET ? 1 : 0 }))
+const safeWorkbook = XLSX.write(output, { bookType: 'xlsx', type: 'buffer' })
+const file = await open(outputPath, 'wx', 0o600)
+try {
+  await file.writeFile(safeWorkbook)
+} finally {
+  await file.close()
 }
-await fs.writeFile(path.join(backupDir, '人员名单.original.xlsx.enc'), encrypt(original), { mode: 0o600 })
-await fs.writeFile(path.join(backupDir, 'pseudonym-map.json.enc'), encrypt(Buffer.from(JSON.stringify(people, null, 2))), { mode: 0o600 })
-XLSX.writeFile(workbook, source, { bookType: 'xlsx', compression: true })
-console.log(JSON.stringify({ anonymizedPeople: people.length, backupDir, people: people.map(({ sheetName, row, alias, id }) => ({ sheetName, row, alias, id })) }))
+process.stdout.write(`安全名单已生成，共 ${recordCount} 条匿名记录。\n`)

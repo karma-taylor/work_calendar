@@ -8,6 +8,7 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
+.venv/
 dist
 evals/results/*
 !evals/results/.gitkeep
@@ -27,6 +28,8 @@ supabase/.temp/
 # Sensitive local roster. This file may contain identity documents and must
 # never be committed, even when it has been anonymized for local use.
 人员名单.xlsx
+*.xlsx
+*.xls
 
 # Editor directories and files
 .vscode/*

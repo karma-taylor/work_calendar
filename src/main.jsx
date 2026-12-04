@@ -1,8 +1,11 @@
-import { Component, StrictMode } from 'react'
+import { Component, lazy, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 import AuthGate from './AuthGate.jsx'
+import { getAppMode } from './lib/cloudStore'
+
+export const EnterpriseApp = lazy(() => import('./EnterpriseApp.jsx'))
 
 class RootErrorBoundary extends Component {
   constructor(props) {
@@ -48,6 +51,6 @@ class RootErrorBoundary extends Component {
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <RootErrorBoundary><AuthGate><App /></AuthGate></RootErrorBoundary>
+    <RootErrorBoundary><AuthGate><Suspense fallback={<p role="status">正在加载页面…</p>}>{getAppMode() === 'enterprise' ? <EnterpriseApp /> : <App />}</Suspense></AuthGate></RootErrorBoundary>
   </StrictMode>,
 )

@@ -1,4 +1,6 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.118.0'
+import { enterpriseRouteState, isApiKeyUsable, validDate } from './policy.ts'
+import { handleEnterpriseRequest } from './v2.ts'
 
 type Role = 'viewer' | 'scheduler' | 'roster_admin'
 type Principal = { channel: 'web' | 'skill' | 'system'; role: Role; userId?: string; keyId?: string }
@@ -12,12 +14,11 @@ type SchedulePatch = {
 const allowedOrigins = (Deno.env.get('WORK_CALENDAR_ALLOWED_ORIGIN') || '').split(',').map((value) => value.trim()).filter(Boolean)
 const workspaceId = Deno.env.get('WORK_CALENDAR_WORKSPACE_ID') || 'default'
 const maxBodyBytes = 64 * 1024, maxProjects = 200, maxAssignments = 100
-const datePattern = /^\d{4}-\d{2}-\d{2}$/, idPattern = /^[A-Za-z0-9_-]{1,96}$/, staffIdPattern = /^staff-[A-Za-z0-9_-]{1,64}$/, aliasPattern = /^[\u3400-\u9fff]{2,4}$/u
+const idPattern = /^[A-Za-z0-9_-]{1,96}$/, staffIdPattern = /^staff-[A-Za-z0-9_-]{1,64}$/, aliasPattern = /^[\u3400-\u9fff]{2,4}$/u
 const knownSources = new Set(['江都', '省建', '科林', 'CSI'])
 const rank: Record<Role, number> = { viewer: 0, scheduler: 1, roster_admin: 2 }
 const asObject = (value: unknown): value is Record<string, any> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const exactKeys = (value: unknown, keys: string[]) => asObject(value) && Object.keys(value).every((key) => keys.includes(key))
-const validDate = (value: unknown) => typeof value === 'string' && datePattern.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`))
 const overlap = (aStart: string, aEnd: string, bStart: string, bEnd: string) => aStart <= bEnd && bStart <= aEnd
 const can = (principal: Principal, required: Role) => rank[principal.role] >= rank[required]
 const estimateTokens = (value: unknown) => Math.ceil(JSON.stringify(value).length / 4)
@@ -31,7 +32,7 @@ const failureCategory = (errorCode?: string) => {
   if (['INVALID_PATCH', 'INVALID_SCOPE', 'INVALID_PAYLOAD', 'INVALID_PROJECT', 'INVALID_ASSIGNMENT'].includes(errorCode)) return 'REQUEST_VALIDATION'
   return 'INTERNAL'
 }
-const cors = (origin: string | null) => allowedOrigin(origin) ? { 'Access-Control-Allow-Origin': origin!, Vary: 'Origin', 'Access-Control-Allow-Headers': 'authorization, content-type, x-work-calendar-key, x-work-calendar-key-id, x-work-calendar-evaluation-case-id', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS' } : {}
+const cors = (origin: string | null): Record<string, string> => allowedOrigin(origin) ? { 'Access-Control-Allow-Origin': origin!, Vary: 'Origin', 'Access-Control-Allow-Headers': 'authorization, content-type, x-work-calendar-key, x-work-calendar-key-id, x-work-calendar-evaluation-case-id', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS' } : {}
 const reply = (body: unknown, status = 200, origin: string | null = null) => new Response(JSON.stringify(body), { status, headers: { ...cors(origin), 'Content-Type': 'application/json' } })
 async function sha256(value: string) { const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)); return Array.from(new Uint8Array(bytes)).map((part) => part.toString(16).padStart(2, '0')).join('') }
 
@@ -44,7 +45,7 @@ function runtimeServiceKey() {
       const parsed = JSON.parse(modernKeys) as Record<string, unknown>
       if (typeof parsed.default === 'string' && parsed.default) return parsed.default
     } catch {
-      // Fall through for projects that have not enabled the new API-key system.
+      // 未启用新版 API Key 的项目继续读取旧版密钥。
     }
   }
   const legacyKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
@@ -111,6 +112,7 @@ function candidate(operation: string, body: Record<string, any>, existing: any[]
 Deno.serve(async (req) => {
   const origin = req.headers.get('origin')
   const url = new URL(req.url)
+  const enterprisePath = url.pathname.endsWith('/v2')
   const schedulePath = url.pathname.endsWith('/schedule')
   const schedulePreviewPath = url.pathname.endsWith('/schedule/preview')
   if (!allowedOrigins.length) return reply({ error: 'SERVER_MISCONFIGURED' }, 500, origin)
@@ -118,36 +120,64 @@ Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors(origin) })
   if (!((req.method === 'GET' && schedulePath) || (req.method === 'PATCH' && schedulePath) || (req.method === 'POST' && schedulePreviewPath) || req.method === 'POST')) return reply({ error: 'METHOD_NOT_ALLOWED' }, 405, origin)
   if (Number(req.headers.get('content-length') || '0') > maxBodyBytes) return reply({ error: 'PAYLOAD_TOO_LARGE' }, 413, origin)
-  const admin = createClient(Deno.env.get('SUPABASE_URL')!, runtimeServiceKey())
+  const databaseUrl = Deno.env.get('SUPABASE_URL')
+  if (!databaseUrl) return reply({ error: 'SERVER_MISCONFIGURED' }, 500, origin)
+  let databaseKey: string
+  try { databaseKey = runtimeServiceKey() } catch { return reply({ error: 'SERVER_MISCONFIGURED' }, 500, origin) }
+  const admin = createClient<any>(databaseUrl, databaseKey)
+  const { data: enterpriseActive, error: activationError } = await admin.rpc('work_calendar_v2_is_active', { p_workspace_id: workspaceId })
+  if (activationError || typeof enterpriseActive !== 'boolean') return reply({ error: 'SERVER_MISCONFIGURED' }, 503, origin)
+  const enterpriseEnabled = Deno.env.get('WORK_CALENDAR_V2_ACTIVE') === 'true'
+  const routeState = enterpriseRouteState(enterpriseActive, enterpriseEnabled, enterprisePath)
+  if (routeState === 'enterprise') {
+    try {
+      return await handleEnterpriseRequest(req, admin, workspaceId, (body, status = 200) => reply(body, status, origin))
+    } catch {
+      return reply({ error: 'INTERNAL_ERROR' }, 500, origin)
+    }
+  }
+  if (routeState === 'upgrade') return reply({ error: 'CLIENT_UPGRADE_REQUIRED' }, 410, origin)
+  if (routeState === 'unavailable') return reply({ error: 'ENTERPRISE_NOT_ACTIVE' }, 503, origin)
   const requestId = crypto.randomUUID(), started = performance.now(); let operation = 'unknown'; let principal: Principal = { channel: 'system', role: 'viewer' }
   const evaluationCaseId = req.headers.get('x-work-calendar-evaluation-case-id') || null
-  const audit = async (success: boolean, errorCode?: string, extra: Record<string, unknown> = {}) => admin.from('work_calendar_events').insert({ actor_channel: principal.channel, actor_user_id: principal.userId || null, actor_key_id: principal.keyId || null, actor_role: principal.role, request_id: requestId, operation, success, error_code: errorCode || null, workspace_id: workspaceId, duration_ms: Math.round(performance.now() - started), skill_version: principal.channel === 'skill' ? Deno.env.get('WORK_CALENDAR_SKILL_VERSION') || null : null, evaluation_case_id: principal.channel === 'skill' && evaluationCaseId && diagnosticCasePattern.test(evaluationCaseId) ? evaluationCaseId : null, failure_category: failureCategory(errorCode), ...extra })
+  const audit = async (success: boolean, errorCode?: string, extra: Record<string, unknown> = {}) => {
+    const { error } = await admin.from('work_calendar_events').insert({ actor_channel: principal.channel, actor_user_id: principal.userId || null, actor_key_id: principal.keyId || null, actor_role: principal.role, request_id: requestId, operation, success, error_code: errorCode || null, workspace_id: workspaceId, duration_ms: Math.round(performance.now() - started), skill_version: principal.channel === 'skill' ? Deno.env.get('WORK_CALENDAR_SKILL_VERSION') || null : null, evaluation_case_id: principal.channel === 'skill' && evaluationCaseId && diagnosticCasePattern.test(evaluationCaseId) ? evaluationCaseId : null, failure_category: failureCategory(errorCode), ...extra })
+    if (error) throw error
+  }
   try {
-    const raw = req.method === 'GET' ? '' : await req.text(); if (raw.length > maxBodyBytes) return reply({ error: 'PAYLOAD_TOO_LARGE' }, 413, origin)
-    const body: unknown = req.method === 'GET' ? {} : JSON.parse(raw)
+    const raw = req.method === 'GET' ? '' : await req.text(); if (new TextEncoder().encode(raw).byteLength > maxBodyBytes) return reply({ error: 'PAYLOAD_TOO_LARGE' }, 413, origin)
+    let body: any = {}
+    if (req.method !== 'GET') {
+      try { body = JSON.parse(raw) } catch { return reply({ error: 'INVALID_PAYLOAD' }, 400, origin) }
+    }
     if (!schedulePath && !schedulePreviewPath && (!asObject(body) || typeof body.action !== 'string')) return reply({ error: 'INVALID_PAYLOAD' }, 400, origin)
     operation = schedulePath ? (req.method === 'GET' ? 'read_schedule' : 'patch_schedule') : schedulePreviewPath ? 'preview_schedule_patch' : (body as Record<string, any>).action
-    if (operation === 'request_login') {
-      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '', ip = req.headers.get('cf-connecting-ip') || req.headers.get('x-forwarded-for') || 'unknown'
-      const [{ data: emailAllowed }, { data: ipAllowed }, { data: member }] = await Promise.all([admin.rpc('consume_work_calendar_login_rate', { p_bucket: await sha256(`email:${email}`) }), admin.rpc('consume_work_calendar_login_rate', { p_bucket: await sha256(`ip:${ip}`) }), email ? admin.from('work_calendar_members').select('email').eq('email', email).eq('is_active', true).maybeSingle() : Promise.resolve({ data: null })])
-      const shouldSend = Boolean(emailAllowed && ipAllowed && member)
-      await audit(shouldSend, emailAllowed && ipAllowed ? 'LOGIN_NOT_ALLOWED' : 'LOGIN_RATE_LIMITED'); return reply({ ok: true, shouldSend }, 200, origin)
-    }
     const key = req.headers.get('x-work-calendar-key'), keyId = req.headers.get('x-work-calendar-key-id')
     if (key && keyId) {
-      const { data: apiKey } = await admin.from('work_calendar_api_keys').select('key_id,key_hash,role,is_active,expires_at').eq('key_id', keyId).maybeSingle()
-      if (!apiKey || !apiKey.is_active || (apiKey.expires_at && new Date(apiKey.expires_at) <= new Date()) || apiKey.key_hash !== await sha256(key)) { await audit(false, 'INVALID_API_KEY'); return reply({ error: 'UNAUTHORIZED' }, 401, origin) }
+      const { data: apiKey, error: keyError } = await admin.from('work_calendar_api_keys').select('key_id,key_hash,role,is_active,expires_at,revoked_at').eq('key_id', keyId).maybeSingle()
+      if (keyError) throw keyError
+      if (!apiKey || !isApiKeyUsable(apiKey) || apiKey.key_hash !== await sha256(key)) { await audit(false, 'INVALID_API_KEY'); return reply({ error: 'UNAUTHORIZED' }, 401, origin) }
       principal = { channel: 'skill', role: apiKey.role as Role, keyId: apiKey.key_id }
     } else {
-      const token = req.headers.get('authorization')?.replace(/^Bearer\s+/i, ''), { data: userData } = token ? await admin.auth.getUser(token) : { data: { user: null } }; const user = userData.user, email = user?.email?.toLowerCase()
+      const token = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '')
+      const { data: userData, error: authError } = token ? await admin.auth.getUser(token) : { data: { user: null }, error: null }
+      if (authError) {
+        if (authError.status === 401 || authError.status === 403) { await audit(false, 'INVALID_JWT'); return reply({ error: 'UNAUTHORIZED' }, 401, origin) }
+        throw authError
+      }
+      const user = userData.user, email = user?.email?.toLowerCase()
       if (!user || !email) { await audit(false, 'INVALID_JWT'); return reply({ error: 'UNAUTHORIZED' }, 401, origin) }
-      const { data: member } = await admin.from('work_calendar_members').select('user_id,role,is_active,revoked_at').eq('email', email).maybeSingle()
+      const { data: member, error: memberError } = await admin.from('work_calendar_members').select('user_id,role,is_active,revoked_at').eq('email', email).maybeSingle()
+      if (memberError) throw memberError
       if (!member || !member.is_active || member.revoked_at || (member.user_id && member.user_id !== user.id)) { await audit(false, 'NOT_ALLOWLISTED'); return reply({ error: 'FORBIDDEN' }, 403, origin) }
-      if (!member.user_id) await admin.from('work_calendar_members').update({ user_id: user.id }).eq('email', email).is('user_id', null)
+      if (!member.user_id) {
+        const { error: bindError } = await admin.from('work_calendar_members').update({ user_id: user.id }).eq('email', email).is('user_id', null)
+        if (bindError) throw bindError
+      }
       principal = { channel: 'web', role: member.role as Role, userId: user.id }
     }
-    const getState = async (name: 'projects' | 'staff') => { const { data, error } = await admin.rpc('read_work_calendar_state', { p_workspace_id: workspaceId, p_state_name: name }).maybeSingle(); if (error) throw error; return data ? { payload: data.payload, revision: data.revision } : { payload: name === 'projects' ? [] : { managers: [], workers: [] }, revision: null } }
-    const writeState = (name: 'projects' | 'staff', payload: unknown, revision: unknown, history: boolean) => admin.rpc('apply_work_calendar_state', { p_workspace_id: workspaceId, p_state_name: name, p_expected_revision: typeof revision === 'string' ? revision : null, p_payload: payload, p_record_history: history })
+    const getState = async (name: 'projects' | 'staff') => { const { data, error } = await admin.rpc('read_work_calendar_state', { p_workspace_id: workspaceId, p_state_name: name }).maybeSingle(); if (error) throw error; const state = data as { payload: unknown; revision: string } | null; return state ? { payload: state.payload, revision: state.revision } : { payload: name === 'projects' ? [] : { managers: [], workers: [] }, revision: null } }
+    const writeState = (payload: unknown, revision: unknown) => admin.rpc('apply_work_calendar_state', { p_workspace_id: workspaceId, p_state_name: 'staff', p_expected_revision: typeof revision === 'string' ? revision : null, p_payload: payload, p_record_history: false })
     if (schedulePath && req.method === 'GET') {
       const personIds = url.searchParams.getAll('person_id')
       const start = url.searchParams.get('start'), end = url.searchParams.get('end')
@@ -160,7 +190,8 @@ Deno.serve(async (req) => {
       const people = [...((staff.payload as any).managers || []), ...((staff.payload as any).workers || [])]
         .filter((person: any) => personIds.includes(person.id))
         .map(({ id, name, sourceSheet, tradeTag }: any) => ({ id, name, sourceSheet, tradeTag }))
-      const result = { revision: schedule?.revision || null, shifts: schedule?.shifts || [], people }
+      const scoped = schedule as { revision?: string; shifts?: unknown[] } | null
+      const result = { revision: scoped?.revision || null, shifts: scoped?.shifts || [], people }
       await audit(true, undefined, { revision: result.revision, query_scope: { personIds, start, end }, returned_records: result.shifts.length, payload_token_estimate: estimateTokens(result) })
       return reply(result, 200, origin)
     }
@@ -187,16 +218,16 @@ Deno.serve(async (req) => {
       if (!can(principal, 'scheduler')) { await audit(false, 'FORBIDDEN'); return reply({ error: 'FORBIDDEN' }, 403, origin) }
       const [projects, staff] = await Promise.all([getState('projects'), getState('staff')]); const command = operation === 'preview' ? String(body.mutation || '') : operation; const next = validateProjects(candidate(command, body, projects.payload as any[]), staff.payload)
       if (operation === 'preview') { await audit(true, undefined, { returned_records: next.length, payload_token_estimate: estimateTokens(next) }); return reply({ ok: true }, 200, origin) }
-      const { data: applied, error } = await writeState('projects', next, body.expectedRevision, true); if (error) throw error
+      const { data: applied, error } = await admin.rpc('apply_work_calendar_project_state', { p_workspace_id: workspaceId, p_expected_revision: typeof body.expectedRevision === 'string' ? body.expectedRevision : null, p_payload: next }); if (error) throw error
       const appliedState = Array.isArray(applied) ? applied[0] : applied
-      if (!appliedState || appliedState.status === 'REVISION_MISMATCH') { await audit(false, 'REVISION_MISMATCH', { revision: appliedState?.revision || null }); return reply({ error: 'REVISION_MISMATCH', revision: appliedState?.revision || null }, 409, origin) }
-      if (appliedState.status !== 'OK') throw new Error('STATE_WRITE_FAILED')
-      const { error: syncError } = await admin.rpc('sync_work_calendar_schedule_from_state', { p_workspace_id: workspaceId }); if (syncError) throw syncError
+      if (appliedState?.status === 'REVISION_MISMATCH') { await audit(false, 'REVISION_MISMATCH', { revision: appliedState.revision || null }); return reply({ error: 'REVISION_MISMATCH', revision: appliedState.revision || null }, 409, origin) }
+      if (appliedState?.status === 'INVALID_STATE' || appliedState?.status === 'SCHEDULING_CONFLICT') { await audit(false, appliedState.status); return reply({ error: appliedState.status }, 422, origin) }
+      if (appliedState?.status !== 'OK') throw new Error('STATE_WRITE_FAILED')
       await audit(true, undefined, { revision: appliedState.revision, returned_records: next.length, payload_token_estimate: estimateTokens(next), created_project_count: operation === 'create_project' ? 1 : 0, change_summary: { operation, project_ids: operation === 'delete_projects' ? body.deleteProjectIds : [body.project.id] } }); return reply({ ok: true, revision: appliedState.revision }, 200, origin)
     }
     if (operation === 'apply_staff') {
       if (!can(principal, 'roster_admin')) { await audit(false, 'FORBIDDEN'); return reply({ error: 'FORBIDDEN' }, 403, origin) }
-      const existing = await getState('staff'), next = validateStaff(body.staff, existing.payload); const { data: applied, error } = await writeState('staff', next, body.expectedRevision, false); if (error) throw error
+      const existing = await getState('staff'), next = validateStaff(body.staff, existing.payload); const { data: applied, error } = await writeState(next, body.expectedRevision); if (error) throw error
       const appliedState = Array.isArray(applied) ? applied[0] : applied
       if (!appliedState || appliedState.status === 'REVISION_MISMATCH') { await audit(false, 'REVISION_MISMATCH', { revision: appliedState?.revision || null }); return reply({ error: 'REVISION_MISMATCH', revision: appliedState?.revision || null }, 409, origin) }
       if (appliedState.status !== 'OK') throw new Error('STATE_WRITE_FAILED')
@@ -207,5 +238,5 @@ Deno.serve(async (req) => {
       const since = typeof body.since === 'string' && new Date(body.since) > new Date(Date.now() - 90 * 86400000) ? body.since : new Date(Date.now() - 30 * 86400000).toISOString(); const { data, error } = await admin.from('work_calendar_events').select('actor_channel,actor_role,operation,success,error_code,failure_category,skill_version,evaluation_case_id,duration_ms,payload_token_estimate,created_project_count,created_at').gte('created_at', since).order('created_at', { ascending: false }).limit(1000); if (error) throw error; await audit(true); return reply({ events: data || [] }, 200, origin)
     }
     await audit(false, 'UNKNOWN_ACTION'); return reply({ error: 'UNKNOWN_ACTION' }, 400, origin)
-  } catch (error) { const code = error instanceof Error && /^[A-Z_]+(?::[A-Za-z0-9_-]+)?$/.test(error.message) ? error.message.split(':')[0] : 'INTERNAL_ERROR'; await audit(false, code); return reply({ error: code }, code === 'SCHEDULING_CONFLICT' ? 422 : 400, origin) }
+  } catch (error) { const code = error instanceof Error && /^[A-Z_]+(?::[A-Za-z0-9_-]+)?$/.test(error.message) ? error.message.split(':')[0] : 'INTERNAL_ERROR'; await audit(false, code); return reply({ error: code }, code === 'SCHEDULING_CONFLICT' ? 422 : ['INTERNAL_ERROR', 'STATE_WRITE_FAILED'].includes(code) ? 500 : 400, origin) }
 })

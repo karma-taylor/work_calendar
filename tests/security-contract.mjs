@@ -3,6 +3,8 @@ import fs from 'node:fs'
 
 const edge = fs.readFileSync(new URL('../supabase/functions/work-calendar/index.ts', import.meta.url), 'utf8')
 const migration = fs.readFileSync(new URL('../supabase/migrations/202608230002_security_hardening.sql', import.meta.url), 'utf8')
+const atomicMigration = fs.readFileSync(new URL('../supabase/migrations/202610260005_atomic_schedule_writes.sql', import.meta.url), 'utf8')
+const authGate = fs.readFileSync(new URL('../src/AuthGate.jsx', import.meta.url), 'utf8')
 
 assert.match(edge, /WORK_CALENDAR_ALLOWED_ORIGIN/)
 assert.match(edge, /SERVER_MISCONFIGURED/)
@@ -18,5 +20,7 @@ assert.match(edge, /x-work-calendar-evaluation-case-id/)
 assert.match(edge, /failure_category/)
 assert.match(migration, /work_calendar_members[\s\S]*role/)
 assert.match(migration, /purge_work_calendar_retention/)
-assert.match(migration, /consume_work_calendar_login_rate/)
+assert.match(atomicMigration, /alter column role set default 'viewer'/)
+assert.match(authGate, /shouldCreateUser: false/)
+assert.doesNotMatch(edge, /request_login|shouldSend/)
 console.log('security contract checks passed')

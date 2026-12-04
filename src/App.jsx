@@ -2,128 +2,28 @@ import { useCallback, useEffect, useMemo, useRef, useState, startTransition } fr
 import './App.css'
 import {
   isCloudEnabled,
-  loadProjectsFromCloud,
-  loadProjectsSnapshotFromCloud,
-  loadStaffFromCloud,
+  loadWorkspaceFromCloud,
   saveStaffToCloud,
   createProjectInCloud,
   updateProjectInCloud,
   deleteProjectsInCloud,
+  readScheduleScope,
+  previewSchedulePatch,
+  applySchedulePatch,
+  getCloudCapabilities,
 } from './lib/cloudStore'
 import { isDemoMode } from './lib/demoMode'
 import { demoProjects, demoStaff } from './demoData'
-
-const TARGET_SHEETS = new Set(['江都', '省建', '科林'])
-const normalize = (value) => String(value ?? '').trim()
-/** CSI 工作表内人员一律按管理人员处理（仍读 C 列姓名、F 列岗位） */
-const isCsiStaffSheet = (sheetName) => {
-  const n = normalize(sheetName).toLowerCase()
-  return n === 'csi' || n === 'csisheet' || n === 'csi sheet'
-}
-const START_ROW_INDEX = 2
-const PROJECTS_STORAGE_KEY = 'work-calendar-projects-v1'
-/** 人员名单解析结果 + 是否曾选择「锁定」——刷新后必能恢复，不依赖文件句柄权限 */
-const STAFF_CACHE_KEY = 'work-calendar-staff-cache-v3'
-
-function readStaffCache() {
-  if (typeof window === 'undefined') {
-    return null
-  }
-  try {
-    const raw = window.localStorage.getItem(STAFF_CACHE_KEY)
-    if (!raw) {
-      return null
-    }
-    const data = JSON.parse(raw)
-    if (!data || !Array.isArray(data.managers) || !Array.isArray(data.workers)) {
-      return null
-    }
-    return {
-      managers: data.managers,
-      workers: data.workers,
-      staffFileName: typeof data.staffFileName === 'string' ? data.staffFileName : '',
-      lockIntent: Boolean(data.lockIntent),
-    }
-  } catch {
-    return null
-  }
-}
-
-const STAFF_DB_NAME = 'work-calendar-db-v1'
-const STAFF_STORE = 'meta'
-const STAFF_HANDLE_KEY = 'staff-excel-handle'
-
-const openStaffDB = () =>
-  new Promise((resolve, reject) => {
-    const req = indexedDB.open(STAFF_DB_NAME, 1)
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains(STAFF_STORE)) {
-        req.result.createObjectStore(STAFF_STORE)
-      }
-    }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-  })
-
-const idbGetStaffHandle = async () => {
-  const db = await openStaffDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STAFF_STORE, 'readonly')
-    const request = tx.objectStore(STAFF_STORE).get(STAFF_HANDLE_KEY)
-    request.onsuccess = () => resolve(request.result ?? null)
-    request.onerror = () => reject(request.error)
-  })
-}
-
-const idbSetStaffHandle = async (handle) => {
-  const db = await openStaffDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STAFF_STORE, 'readwrite')
-    tx.objectStore(STAFF_STORE).put(handle, STAFF_HANDLE_KEY)
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error)
-  })
-}
-
-const idbClearStaffHandle = async () => {
-  const db = await openStaffDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STAFF_STORE, 'readwrite')
-    tx.objectStore(STAFF_STORE).delete(STAFF_HANDLE_KEY)
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error)
-  })
-}
-
-const supportsFilePicker = () => typeof window !== 'undefined' && 'showOpenFilePicker' in window
+import { buildMonthDays, dayDiff, hasDateOverlap, toDayStart, toInputDate } from './features/calendar/calendarDomain'
+import { CalendarBoard } from './features/calendar/CalendarBoard'
+import { validatePseudonymousRoster } from './features/roster/rosterDomain'
+import { parseStaffBuffer, readFileWithProgress, supportsFilePicker } from './features/roster/rosterFile'
+import { MultiPeoplePicker } from './features/roster/MultiPeoplePicker'
+import { assignmentIdsByRole, buildEditForm, getProjectAssignments, materializeEditAssignments } from './features/projects/projectDomain'
+import { buildSchedulePatches, requiresWholeProjectSave } from './features/projects/schedulePatch'
+import { idbClearStaffHandle, idbGetStaffHandle, idbSetStaffHandle, PROJECTS_STORAGE_KEY, readStaffCache, STAFF_CACHE_KEY } from './lib/localStore'
 
 const today = new Date()
-
-const toInputDate = (date) => {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
-
-const buildMonthDays = (year, month) => {
-  const firstDay = new Date(year, month, 1)
-  const firstWeekday = (firstDay.getDay() + 6) % 7
-  const startDate = new Date(year, month, 1 - firstWeekday)
-  const days = []
-
-  for (let i = 0; i < 42; i += 1) {
-    const current = new Date(startDate)
-    current.setDate(startDate.getDate() + i)
-    days.push({
-      key: toInputDate(current),
-      date: current,
-      inCurrentMonth: current.getMonth() === month,
-    })
-  }
-
-  return days
-}
 
 const getDisplayName = (list, ids) =>
   ids
@@ -134,81 +34,7 @@ const getDisplayName = (list, ids) =>
     .filter(Boolean)
     .join(', ')
 
-const MS_PER_DAY = 24 * 60 * 60 * 1000
-
-const toDayStart = (dateValue) => {
-  const date = new Date(dateValue)
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate())
-}
-
-const dayDiff = (a, b) => Math.round((toDayStart(a) - toDayStart(b)) / MS_PER_DAY)
 const personUniqueKey = (person) => person.id
-
-const readFileWithProgress = (file, onProgress) =>
-  new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result)
-    reader.onerror = () => reject(new Error('文件读取失败'))
-    reader.onprogress = (event) => {
-      if (event.lengthComputable && typeof onProgress === 'function') {
-        const percent = Math.min(95, Math.round((event.loaded / event.total) * 95))
-        onProgress(percent)
-      }
-    }
-    reader.readAsArrayBuffer(file)
-  })
-
-const parseStaffBuffer = async (buffer) => {
-  const xlsxMod = await import('xlsx')
-  const XLSX = xlsxMod.default ?? xlsxMod
-  const workbook = XLSX.read(buffer, { type: 'array' })
-  const managers = []
-  const workers = []
-
-  workbook.SheetNames.forEach((sheetName) => {
-    if (!TARGET_SHEETS.has(sheetName) && !isCsiStaffSheet(sheetName)) {
-      return
-    }
-    const sheet = workbook.Sheets[sheetName]
-    const rows = XLSX.utils.sheet_to_json(sheet, {
-      header: 1,
-      raw: false,
-      defval: '',
-    })
-    for (let rowIndex = START_ROW_INDEX; rowIndex < rows.length; rowIndex += 1) {
-      const row = rows[rowIndex] || []
-      const name = normalize(row[2])
-      const title = normalize(row[5])
-      if (!name) {
-        continue
-      }
-      const item = {
-        id: normalize(row[4]) || `staff-${sheetName}-${rowIndex + 1}`,
-        name,
-        title,
-        tradeTag: title || '未分类',
-        sourceSheet: sheetName,
-      }
-      if (isCsiStaffSheet(sheetName)) {
-        managers.push(item)
-      } else if (title.includes('工')) {
-        workers.push(item)
-      } else {
-        managers.push(item)
-      }
-    }
-  })
-
-  return { managers, workers }
-}
-
-const hasDateOverlap = (startA, endA, startB, endB) => {
-  const aStart = toDayStart(startA)
-  const aEnd = toDayStart(endA)
-  const bStart = toDayStart(startB)
-  const bEnd = toDayStart(endB)
-  return aStart <= bEnd && bStart <= aEnd
-}
 
 const createEmptyAssignment = (startDate, endDate) => ({
   id: crypto.randomUUID(),
@@ -218,54 +44,6 @@ const createEmptyAssignment = (startDate, endDate) => ({
   segmentEnd: endDate,
   note: '',
 })
-
-/** 明亮界面下的工单胶囊调色板：低饱和底色 + 清晰文字与细边框 */
-const PROJECT_PALETTE = [
-  { bg: '#e4f4ed', fg: '#176b51', border: '#bfe1cf' },
-  { bg: '#e4f2f8', fg: '#286778', border: '#bfdae6' },
-  { bg: '#e9f5df', fg: '#4e7530', border: '#cee4b9' },
-  { bg: '#efeafa', fg: '#66528d', border: '#d8cbed' },
-  { bg: '#f9e8ee', fg: '#93516a', border: '#ebc6d4' },
-  { bg: '#fff3d9', fg: '#90651d', border: '#f0dcae' },
-  { bg: '#e2f5f0', fg: '#237768', border: '#bde2d8' },
-  { bg: '#fbe8e4', fg: '#9b5545', border: '#efc9bf' },
-]
-
-const getProjectColor = (projectId) => {
-  if (!projectId) {
-    return PROJECT_PALETTE[0]
-  }
-  let hash = 0
-  for (let i = 0; i < projectId.length; i += 1) {
-    hash = (hash * 31 + projectId.charCodeAt(i)) >>> 0
-  }
-  return PROJECT_PALETTE[hash % PROJECT_PALETTE.length]
-}
-
-const getProjectAssignments = (project) => {
-  if (Array.isArray(project.assignments) && project.assignments.length > 0) {
-    return project.assignments
-  }
-  const start = project.startDate
-  const end = project.endDate
-  const legacyManagers = (project.managerIds || []).map((personId) => ({
-    id: `${project.id}-legacy-manager-${personId}`,
-    personId,
-    role: 'manager',
-    segmentStart: start,
-    segmentEnd: end,
-    note: '',
-  }))
-  const legacyWorkers = (project.workerIds || []).map((personId) => ({
-    id: `${project.id}-legacy-worker-${personId}`,
-    personId,
-    role: 'worker',
-    segmentStart: start,
-    segmentEnd: end,
-    note: '',
-  }))
-  return [...legacyManagers, ...legacyWorkers]
-}
 
 const getAssignmentsByDay = (project, allPeople) => {
   const rows = getProjectAssignments(project)
@@ -290,7 +68,7 @@ const getAssignmentsByDay = (project, allPeople) => {
         result[dayKey] = []
       }
       result[dayKey].push(line)
-      cursor = new Date(cursor.getTime() + MS_PER_DAY)
+      cursor.setDate(cursor.getDate() + 1)
     }
   })
   return Object.entries(result)
@@ -301,92 +79,14 @@ const getAssignmentsByDay = (project, allPeople) => {
     }))
 }
 
-function MultiPeoplePicker({ options, selectedIds, onChange, placeholder }) {
-  const detailsRef = useRef(null)
-  const [keyword, setKeyword] = useState('')
-  const [company, setCompany] = useState('全部')
-  const selectedSet = useMemo(() => new Set(selectedIds || []), [selectedIds])
-  const filteredOptions = useMemo(() => {
-    const q = keyword.trim().toLowerCase()
-    return options.filter((person) =>
-      (company === '全部' || person.sourceSheet === company) && (!q || person.name.toLowerCase().includes(q)),
-    )
-  }, [keyword, options, company])
-  const companies = useMemo(() => ['全部', ...Array.from(new Set(options.map((person) => person.sourceSheet)))], [options])
-
-  const toggleId = (id) => {
-    if (selectedSet.has(id)) {
-      onChange((selectedIds || []).filter((item) => item !== id))
-      return
-    }
-    onChange([...(selectedIds || []), id])
-  }
-
-  const summaryText =
-    selectedIds?.length > 0 ? `已选 ${selectedIds.length} 人` : placeholder || '选择人员'
-
-  return (
-    <details className="people-picker" ref={detailsRef}>
-      <summary className="people-picker-summary">{summaryText}</summary>
-      <div className="people-picker-panel">
-        <input
-          className="people-picker-search"
-          value={keyword}
-          onChange={(event) => setKeyword(event.target.value)}
-          placeholder="搜索姓名"
-        />
-        <div className="people-picker-actions">
-          <div className="people-picker-companies">
-            {companies.map((item) => (
-              <button type="button" key={item} className={item === company ? 'secondary-btn small active' : 'secondary-btn small'} onClick={() => setCompany(item)}>{item}</button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="secondary-btn small"
-            onClick={() => onChange(Array.from(new Set([...(selectedIds || []), ...filteredOptions.map((item) => item.id)])))}
-          >
-            全选
-          </button>
-          <button type="button" className="secondary-btn small" onClick={() => onChange([])}>
-            清空
-          </button>
-          <button
-            type="button"
-            className="secondary-btn small"
-            onClick={() => detailsRef.current?.removeAttribute('open')}
-          >
-            关闭选项
-          </button>
-        </div>
-        <div className="people-picker-list">
-          {filteredOptions.length === 0 && <div className="people-picker-empty">无匹配人员</div>}
-          {filteredOptions.map((person) => (
-            <label key={person.id} className="people-picker-item">
-              <input
-                type="checkbox"
-                checked={selectedSet.has(person.id)}
-                onChange={() => toggleId(person.id)}
-              />
-              <span className="people-picker-label">
-                {person.name}
-              </span>
-            </label>
-          ))}
-        </div>
-      </div>
-    </details>
-  )
-}
-
 function App() {
   const [currentYear, setCurrentYear] = useState(today.getFullYear())
   const [currentMonth, setCurrentMonth] = useState(today.getMonth())
-  const [managers, setManagers] = useState(() => (isDemoMode ? demoStaff.managers : readStaffCache()?.managers ?? []))
-  const [workers, setWorkers] = useState(() => (isDemoMode ? demoStaff.workers : readStaffCache()?.workers ?? []))
-  const [staffFileName, setStaffFileName] = useState(() => (isDemoMode ? '作品集虚构数据' : readStaffCache()?.staffFileName ?? ''))
+  const [managers, setManagers] = useState(() => (isDemoMode ? demoStaff.managers : isCloudEnabled() ? [] : readStaffCache()?.managers ?? []))
+  const [workers, setWorkers] = useState(() => (isDemoMode ? demoStaff.workers : isCloudEnabled() ? [] : readStaffCache()?.workers ?? []))
+  const [staffFileName, setStaffFileName] = useState(() => (isDemoMode ? '作品集虚构数据' : isCloudEnabled() ? '' : readStaffCache()?.staffFileName ?? ''))
   /** 与本地 Excel 的锁定关系（含缓存的「曾锁定」状态，刷新后从 localStorage 恢复） */
-  const [staffFileLocked, setStaffFileLocked] = useState(() => (isDemoMode ? false : readStaffCache()?.lockIntent ?? false))
+  const [staffFileLocked, setStaffFileLocked] = useState(() => (isDemoMode || isCloudEnabled() ? false : readStaffCache()?.lockIntent ?? false))
   /** 曾锁定但 IndexedDB 句柄失效或权限未通过：名单仍来自缓存，需重新选文件才能自动跟文件同步 */
   const [staffNeedRelink, setStaffNeedRelink] = useState(false)
   const staffHandleRef = useRef(null)
@@ -403,6 +103,10 @@ function App() {
   const [filterKeyword, setFilterKeyword] = useState('')
   /** 开启后点击日历工单条可删除工单 */
   const [deleteMode, setDeleteMode] = useState(false)
+  const [capabilities, setCapabilities] = useState(() => getCloudCapabilities())
+  const [cloudError, setCloudError] = useState('')
+  const canSchedule = !isCloudEnabled() || capabilities.canSchedule
+  const canManageRoster = !isCloudEnabled() || capabilities.canManageRoster
   const [form, setForm] = useState({
     name: '',
     startDate: toInputDate(today),
@@ -437,6 +141,7 @@ function App() {
 
   const persistStaffImport = async (result) => {
     if (isDemoMode) return
+    validatePseudonymousRoster(result)
     if (isCloudEnabled()) {
       await saveStaffToCloud(result)
     }
@@ -447,11 +152,11 @@ function App() {
     let cancelled = false
     void (async () => {
       try {
-        const raw = window.localStorage.getItem(PROJECTS_STORAGE_KEY)
-        if (raw) {
-          const parsed = JSON.parse(raw)
-          if (Array.isArray(parsed) && !cancelled) {
-            setProjects(parsed)
+        if (!isCloudEnabled()) {
+          const raw = window.localStorage.getItem(PROJECTS_STORAGE_KEY)
+          if (raw) {
+            const parsed = JSON.parse(raw)
+            if (Array.isArray(parsed) && !cancelled) setProjects(parsed)
           }
         }
       } catch (error) {
@@ -460,28 +165,24 @@ function App() {
 
       if (isCloudEnabled()) {
         try {
-          const cloudProjects = await loadProjectsFromCloud()
-          if (Array.isArray(cloudProjects) && !cancelled) {
-            setProjects(cloudProjects)
-          } else if (!cancelled) {
-            const snapshotProjects = await loadProjectsSnapshotFromCloud()
-            if (Array.isArray(snapshotProjects)) {
-              setProjects(snapshotProjects)
-              window.localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(snapshotProjects))
-              console.warn('主云端工单为空，已自动从最近快照恢复。')
-            }
+          const workspace = await loadWorkspaceFromCloud()
+          if (!cancelled) {
+            setProjects(workspace.projects)
+            applyStaffResult(workspace.staff, workspace.staff.staffFileName || '云端名单')
+            setStaffFileLocked(Boolean(workspace.staff.lockIntent))
+            setCapabilities(workspace.capabilities)
+            setCloudError('')
           }
         } catch (error) {
-          console.error('读取云端工单失败', error)
-          try {
-            const snapshotProjects = await loadProjectsSnapshotFromCloud()
-            if (Array.isArray(snapshotProjects) && !cancelled) {
-              setProjects(snapshotProjects)
-              window.localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(snapshotProjects))
-              console.warn('主云端工单读取失败，已自动从最近快照恢复。')
-            }
-          } catch (snapshotError) {
-            console.error('读取云端工单快照失败', snapshotError)
+          console.error('读取云端数据失败', error)
+          if (!cancelled) {
+            setProjects([])
+            setManagers([])
+            setWorkers([])
+            setStaffFileName('')
+            setCapabilities({ role: null, canSchedule: false, canManageRoster: false, canViewMetrics: false })
+            setCloudError('云端数据读取失败，请检查连接后刷新页面。')
+            window.alert(`读取云端数据失败：${error?.message || error}`)
           }
         }
       }
@@ -493,10 +194,10 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applyStaffResult])
 
   useEffect(() => {
-    if (isDemoMode || !projectsHydrated) {
+    if (isDemoMode || isCloudEnabled() || !projectsHydrated) {
       return
     }
     try {
@@ -508,7 +209,7 @@ function App() {
 
   /** 人员名单持久化：刷新即可恢复，不依赖文件系统 API 权限 */
   useEffect(() => {
-    if (isDemoMode) return undefined
+    if (isDemoMode || isCloudEnabled()) return undefined
     try {
       window.localStorage.setItem(
         STAFF_CACHE_KEY,
@@ -529,36 +230,9 @@ function App() {
     }
   }, [managers, workers, staffFileName, staffFileLocked])
 
-  /** 云端人员名单恢复（若存在云端数据，优先覆盖本地缓存） */
-  useEffect(() => {
-    if (!isCloudEnabled()) {
-      return undefined
-    }
-    let cancelled = false
-    void (async () => {
-      try {
-        const cloudStaff = await loadStaffFromCloud()
-        if (
-          !cancelled &&
-          cloudStaff &&
-          Array.isArray(cloudStaff.managers) &&
-          Array.isArray(cloudStaff.workers)
-        ) {
-          applyStaffResult(cloudStaff, cloudStaff.staffFileName || '云端名单')
-          setStaffFileLocked(Boolean(cloudStaff.lockIntent))
-        }
-      } catch (error) {
-        console.error('读取云端人员名单失败', error)
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [applyStaffResult])
-
   /** 从 IndexedDB 恢复上次锁定的 Excel 文件句柄（用于检测磁盘文件是否更新；失败时仍保留 localStorage 中的名单） */
   useEffect(() => {
-    if (isDemoMode || !('indexedDB' in window)) {
+    if (isDemoMode || isCloudEnabled() || !('indexedDB' in window)) {
       return undefined
     }
     let cancelled = false
@@ -758,41 +432,6 @@ function App() {
       assignments: [],
     })
   }
-
-  const buildEditFormFromProject = useCallback((project) => {
-    const assignments = getProjectAssignments(project)
-    const managerIds = Array.from(
-      new Set(
-        assignments
-          .filter((assignment) => assignment.role === 'manager')
-          .map((assignment) => assignment.personId),
-      ),
-    )
-    const workerRowsMap = new Map()
-    assignments
-      .filter((assignment) => assignment.role === 'worker')
-      .forEach((assignment) => {
-        const key = `${assignment.segmentStart}|${assignment.segmentEnd}|${assignment.trade || ''}|${assignment.note || ''}`
-        if (!workerRowsMap.has(key)) {
-          workerRowsMap.set(key, {
-            id: crypto.randomUUID(),
-            personIds: [],
-            trade: assignment.trade || '',
-            segmentStart: assignment.segmentStart,
-            segmentEnd: assignment.segmentEnd,
-            note: assignment.note || '',
-          })
-        }
-        workerRowsMap.get(key).personIds.push(assignment.personId)
-      })
-    return {
-      name: project.name,
-      startDate: project.startDate,
-      endDate: project.endDate,
-      managerIds,
-      assignments: Array.from(workerRowsMap.values()),
-    }
-  }, [])
 
   const applyEditDateChange = (field, value) => {
     setEditForm((prev) => {
@@ -1198,7 +837,7 @@ function App() {
     if (!selectedProject) {
       return
     }
-    setEditForm(buildEditFormFromProject(selectedProject))
+    setEditForm(buildEditForm(selectedProject))
     setEditingProject(true)
   }
 
@@ -1223,27 +862,7 @@ function App() {
       return
     }
 
-    const workerAssignments = editForm.assignments.flatMap((row) =>
-      (row.personIds || []).map((personId) => ({
-        id: crypto.randomUUID(),
-        personId,
-        role: 'worker',
-        trade: workers.find((person) => person.id === personId)?.tradeTag || '未分类',
-        segmentStart: row.segmentStart,
-        segmentEnd: row.segmentEnd,
-        note: row.note || '',
-      })),
-    )
-    const managerAssignments = editForm.managerIds.map((personId) => ({
-      id: crypto.randomUUID(),
-      personId,
-      role: 'manager',
-      trade: '',
-      segmentStart: editForm.startDate,
-      segmentEnd: editForm.endDate,
-      note: '',
-    }))
-    const normalizedAssignments = [...managerAssignments, ...workerAssignments]
+    const normalizedAssignments = materializeEditAssignments(editForm, workers)
     const invalidAssignment = normalizedAssignments.find((assignment) => {
       if (!assignment.personId) {
         return true
@@ -1308,20 +927,8 @@ function App() {
       return
     }
 
-    const managerIds = Array.from(
-      new Set(
-        normalizedAssignments
-          .filter((assignment) => assignment.role === 'manager')
-          .map((assignment) => assignment.personId),
-      ),
-    )
-    const workerIds = Array.from(
-      new Set(
-        normalizedAssignments
-          .filter((assignment) => assignment.role === 'worker')
-          .map((assignment) => assignment.personId),
-      ),
-    )
+    const managerIds = assignmentIdsByRole(normalizedAssignments, 'manager')
+    const workerIds = assignmentIdsByRole(normalizedAssignments, 'worker')
 
     const nextProject = {
       ...selectedProject,
@@ -1336,7 +943,27 @@ function App() {
     }
 
     try {
-      if (isCloudEnabled()) await updateProjectInCloud(nextProject)
+      if (isCloudEnabled()) {
+        const beforeAssignments = getProjectAssignments(selectedProject)
+        const hasMetadataChanges = selectedProject.name !== nextProject.name || selectedProject.startDate !== nextProject.startDate || selectedProject.endDate !== nextProject.endDate
+        const wholeProjectSave = hasMetadataChanges || requiresWholeProjectSave(beforeAssignments, normalizedAssignments)
+        if (wholeProjectSave && beforeAssignments.some((previous) => normalizedAssignments.some((next) => next.id === previous.id && next.personId !== previous.personId))) {
+          throw new Error('改派人员需单独保存，请先保存工单信息或新增班次。')
+        }
+        const patches = wholeProjectSave ? null : buildSchedulePatches(beforeAssignments, normalizedAssignments)
+        if (patches?.length) {
+          const personIds = Array.from(new Set([...beforeAssignments, ...normalizedAssignments].map((item) => item.personId)))
+          const start = [selectedProject.startDate, nextProject.startDate].sort()[0]
+          const end = [selectedProject.endDate, nextProject.endDate].sort().at(-1)
+          const scope = await readScheduleScope({ personIds, start, end })
+          const payload = { expectedRevision: scope.revision, patches }
+          await previewSchedulePatch(payload)
+          if (!window.confirm(`已通过云端校验，将修改 ${patches.length} 条班次。确定应用吗？`)) return
+          await applySchedulePatch(payload)
+        } else if (wholeProjectSave) {
+          await updateProjectInCloud(nextProject)
+        }
+      }
       setProjects((prev) => prev.map((project) => (project.id === selectedProject.id ? nextProject : project)))
       setSelectedProject(nextProject)
       setEditingProject(false)
@@ -1421,33 +1048,34 @@ function App() {
             <div className="demo-mode-notice" role="status">公开演示 · 虚构数据 · 只读</div>
           ) : (
             <>
-          <label className="delete-mode-toggle">
+          {canSchedule && <label className="delete-mode-toggle">
             <input
               type="checkbox"
               checked={deleteMode}
               onChange={(event) => setDeleteMode(event.target.checked)}
             />
             删除模式
-          </label>
-          <button className="lock-btn" type="button" onClick={() => void pickLockStaffFile()}>
+          </label>}
+          {canManageRoster && <button className="lock-btn" type="button" onClick={() => void pickLockStaffFile()}>
             {staffFileLocked ? '更换锁定名单' : '锁定人员名单文件'}
-          </button>
-          {staffFileLocked && (
+          </button>}
+          {canManageRoster && staffFileLocked && (
             <button className="secondary-btn" type="button" onClick={() => void clearStaffLock()}>
               解除锁定
             </button>
           )}
-          <label className="import-btn">
-            临时导入Excel
+          {canManageRoster && <label className="import-btn">
+            导入安全名单
             <input type="file" accept=".xlsx,.xls" onChange={handleStaffFile} />
-          </label>
-          <button className="create-btn" type="button" onClick={() => setShowModal(true)}>
+          </label>}
+          {canSchedule && <button className="create-btn" type="button" onClick={() => setShowModal(true)}>
             创建工单
-          </button>
+          </button>}
             </>
           )}
         </div>
       </header>
+      {cloudError && <div className="staff-relink-banner" role="alert">{cloudError}</div>}
       {staffNeedRelink && (
         <div className="staff-relink-banner" role="status">
           本地 Excel
@@ -1457,9 +1085,9 @@ function App() {
       <p className="staff-tip">
         名单: {staffFileName || '未导入'} | 管理人员 {managers.length} 人 | 工人 {workers.length} 人
         {isDemoMode ? ' | 本站不读取本地文件或云端真实数据' : isCloudEnabled() ? ' | 云端同步已启用（免费 Supabase）' : ' | 当前仅本地缓存'}
-        {!isDemoMode && (staffFileLocked
-          ? ' | 已锁定（名单已存本机浏览器，刷新保留；若文件句柄有效，保存 Excel 后约 8 秒内自动更新）'
-          : ' | 名单已缓存到本机浏览器（刷新保留）')}
+        {!isDemoMode && (isCloudEnabled()
+          ? staffFileLocked ? ' | 本次会话已锁定名单文件' : ' | 名单从云端读取'
+          : staffFileLocked ? ' | 已锁定（刷新保留；保存 Excel 后约 8 秒内自动更新）' : ' | 名单已缓存到本机浏览器（刷新保留）')}
         {!isDemoMode && !staffFileLocked && supportsFilePicker()
           ? ' | 建议点「锁定人员名单文件」关联本地文件'
           : ''}
@@ -1467,61 +1095,13 @@ function App() {
         {deleteMode ? ' | 删除模式已开：点击蓝色工单条即可删除' : ''}
       </p>
 
-      <section className="calendar-board">
-        <div className="weekday-row">
-          {weekdayHeaders.map((header) => (
-            <div className="weekday" key={header}>
-              {header}
-            </div>
-          ))}
-        </div>
-
-        {weeks.map((week, weekIndex) => {
-          const segments = getWeekSegments(week)
-          const laneCount = Math.max(
-            1,
-            segments.reduce((maxLane, segment) => Math.max(maxLane, segment.lane + 1), 0),
-          )
-
-          return (
-            <div className="week-block" key={`week-${weekIndex}`}>
-              <div className="week-days">
-                {week.map((day) => (
-                  <article className={`day-cell ${day.inCurrentMonth ? '' : 'muted'}`} key={day.key}>
-                    <div className="day-number">{day.date.getDate()}</div>
-                  </article>
-                ))}
-              </div>
-              <div className="week-lines" style={{ height: `${laneCount * 28 + 4}px` }}>
-                {segments.map((segment) => {
-                  const color = getProjectColor(segment.project.id)
-                  return (
-                    <button
-                      type="button"
-                      key={`${segment.project.id}-${weekIndex}`}
-                      className={`project-line ${segment.continuedFromPrev ? 'continued-left' : 'start'} ${segment.continuedToNext ? 'continued-right' : 'end'} ${deleteMode ? 'delete-mode' : ''}`}
-                      style={{
-                        left: `calc(${segment.startIndex} * (100% / 7) + 6px)`,
-                        width: `calc(${segment.span} * (100% / 7) - 12px)`,
-                        top: `${segment.lane * 28 + 2}px`,
-                        '--block-bg': color.bg,
-                        '--block-fg': color.fg,
-                        '--block-border': color.border,
-                      }}
-                      title={
-                        deleteMode ? `${segment.project.name}（点击删除）` : segment.project.name
-                      }
-                      onClick={() => handleProjectLineClick(segment.project)}
-                    >
-                      <span>{segment.project.name}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-          )
-        })}
-      </section>
+      <CalendarBoard
+        weekdayHeaders={weekdayHeaders}
+        weeks={weeks}
+        getWeekSegments={getWeekSegments}
+        deleteMode={deleteMode}
+        onProjectClick={handleProjectLineClick}
+      />
 
       {showModal && (
         <div className="modal-mask">
@@ -1662,7 +1242,7 @@ function App() {
           <div className="project-modal details-modal">
             <div className="fieldset-head">
               <h2>工单详情</h2>
-              {!isDemoMode && <button
+              {!isDemoMode && canSchedule && <button
                 type="button"
                 className="secondary-btn small"
                 onClick={() => {
@@ -1815,7 +1395,7 @@ function App() {
               </section>
             )}
             <div className="modal-actions">
-              {!isDemoMode && deleteMode && (
+              {!isDemoMode && canSchedule && deleteMode && (
                 <button
                   className="danger-btn"
                   type="button"
@@ -1824,7 +1404,7 @@ function App() {
                   删除此工单
                 </button>
               )}
-              {!isDemoMode && editingProject && (
+              {!isDemoMode && canSchedule && editingProject && (
                 <button className="create-btn" type="button" onClick={saveProjectEdit}>
                   保存修改
                 </button>
