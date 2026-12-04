@@ -3,6 +3,9 @@ import './App.css'
 import {
   isCloudEnabled,
   loadWorkspaceFromCloud,
+  pollWorkspaceFromCloud,
+  acceptCloudWorkspaceSnapshot,
+  getCloudRevisions,
   saveStaffToCloud,
   createProjectInCloud,
   updateProjectInCloud,
@@ -15,6 +18,8 @@ import {
 import { isDemoMode } from './lib/demoMode'
 import { demoProjects, demoStaff } from './demoData'
 import { buildMonthDays, dayDiff, hasDateOverlap, toDayStart, toInputDate } from './features/calendar/calendarDomain'
+import { evaluateCloudSync } from './features/calendar/cloudSync'
+import { exportMonthlyScheduleWorkbook } from './features/calendar/exportSchedule'
 import { CalendarBoard } from './features/calendar/CalendarBoard'
 import { validatePseudonymousRoster } from './features/roster/rosterDomain'
 import { parseStaffBuffer, readFileWithProgress, supportsFilePicker } from './features/roster/rosterFile'
@@ -105,6 +110,13 @@ function App() {
   const [deleteMode, setDeleteMode] = useState(false)
   const [capabilities, setCapabilities] = useState(() => getCloudCapabilities())
   const [cloudError, setCloudError] = useState('')
+  const [pendingCloudUpdate, setPendingCloudUpdate] = useState(null)
+  const [lastSyncedAt, setLastSyncedAt] = useState('')
+  const [exportingSchedule, setExportingSchedule] = useState(false)
+  const isEditingRef = useRef(false)
+  const selectedProjectIdRef = useRef(null)
+  const syncInFlightRef = useRef(false)
+  const lastSyncCheckRef = useRef(0)
   const canSchedule = !isCloudEnabled() || capabilities.canSchedule
   const canManageRoster = !isCloudEnabled() || capabilities.canManageRoster
   const [form, setForm] = useState({
@@ -195,6 +207,127 @@ function App() {
       cancelled = true
     }
   }, [applyStaffResult])
+
+  useEffect(() => {
+    isEditingRef.current = showModal || editingProject
+  }, [showModal, editingProject])
+
+  useEffect(() => {
+    selectedProjectIdRef.current = selectedProject?.id || null
+  }, [selectedProject])
+
+  const applyCloudSnapshotToUi = useCallback(
+    (workspace, options = {}) => {
+      acceptCloudWorkspaceSnapshot(workspace)
+      setProjects(workspace.projects)
+      applyStaffResult(workspace.staff, workspace.staff.staffFileName || '云端名单')
+      setStaffFileLocked(Boolean(workspace.staff.lockIntent))
+      setCapabilities(workspace.capabilities)
+      setCloudError('')
+      setPendingCloudUpdate(null)
+      setLastSyncedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+      if (options.updateSelectedProject) {
+        setSelectedProject(options.nextSelectedProject ?? null)
+      }
+    },
+    [applyStaffResult],
+  )
+
+  useEffect(() => {
+    if (isDemoMode || !isCloudEnabled() || !projectsHydrated) {
+      return undefined
+    }
+    let cancelled = false
+
+    const checkCloudUpdate = async (minGapMs = 2000) => {
+      if (cancelled || document.visibilityState === 'hidden' || syncInFlightRef.current) {
+        return
+      }
+      const now = Date.now()
+      if (now - lastSyncCheckRef.current < minGapMs) {
+        return
+      }
+      syncInFlightRef.current = true
+      lastSyncCheckRef.current = now
+      try {
+        const incoming = await pollWorkspaceFromCloud()
+        if (cancelled) return
+        const decision = evaluateCloudSync({
+          currentRevisions: getCloudRevisions(),
+          incoming,
+          isEditing: isEditingRef.current,
+          selectedProjectId: selectedProjectIdRef.current,
+        })
+        if (decision.action === 'apply') {
+          applyCloudSnapshotToUi(decision.workspace, {
+            updateSelectedProject: Boolean(selectedProjectIdRef.current),
+            nextSelectedProject: decision.nextSelectedProject,
+          })
+        } else if (decision.action === 'notify_conflict') {
+          setPendingCloudUpdate(decision.pendingWorkspace)
+        }
+      } catch (error) {
+        console.warn('后台检查云端更新失败（已保留当前状态）', error)
+      } finally {
+        syncInFlightRef.current = false
+      }
+    }
+
+    const onFocus = () => {
+      void checkCloudUpdate(2000)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkCloudUpdate(2000)
+      }
+    }
+
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+    const timer = window.setInterval(() => {
+      void checkCloudUpdate(10000)
+    }, 15000)
+
+    return () => {
+      cancelled = true
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.clearInterval(timer)
+    }
+  }, [projectsHydrated, applyCloudSnapshotToUi])
+
+  const handleApplyPendingCloudUpdate = () => {
+    if (!pendingCloudUpdate) return
+    const nextSelected = selectedProject
+      ? pendingCloudUpdate.projects.find((item) => item.id === selectedProject.id) || null
+      : null
+    setShowModal(false)
+    setEditingProject(false)
+    setEditForm(null)
+    applyCloudSnapshotToUi(pendingCloudUpdate, {
+      updateSelectedProject: Boolean(selectedProject),
+      nextSelectedProject: nextSelected,
+    })
+  }
+
+  const handleExportMonthlySchedule = async () => {
+    if (exportingSchedule) return
+    setExportingSchedule(true)
+    try {
+      await exportMonthlyScheduleWorkbook({
+        year: currentYear,
+        month: currentMonth,
+        projects,
+        managers,
+        workers,
+      })
+    } catch (error) {
+      console.error('导出排班表失败', error)
+      window.alert(`导出排班表失败：${error?.message || error}`)
+    } finally {
+      setExportingSchedule(false)
+    }
+  }
 
   useEffect(() => {
     if (isDemoMode || isCloudEnabled() || !projectsHydrated) {
@@ -1044,6 +1177,14 @@ function App() {
           </button>
         </div>
         <div className="header-actions">
+          <button
+            className="secondary-btn"
+            type="button"
+            disabled={exportingSchedule}
+            onClick={() => void handleExportMonthlySchedule()}
+          >
+            {exportingSchedule ? '导出中...' : '导出本月排班'}
+          </button>
           {isDemoMode ? (
             <div className="demo-mode-notice" role="status">公开演示 · 虚构数据 · 只读</div>
           ) : (
@@ -1076,6 +1217,18 @@ function App() {
         </div>
       </header>
       {cloudError && <div className="staff-relink-banner" role="alert">{cloudError}</div>}
+      {pendingCloudUpdate && (
+        <div className="staff-relink-banner" role="status">
+          云端排班已在其他端（如 WorkBuddy 或其他窗口）更新；为避免覆盖你正在编辑的内容，当前未自动刷新。{' '}
+          <button
+            className="secondary-btn small"
+            type="button"
+            onClick={handleApplyPendingCloudUpdate}
+          >
+            放弃草稿并刷新
+          </button>
+        </div>
+      )}
       {staffNeedRelink && (
         <div className="staff-relink-banner" role="status">
           本地 Excel
@@ -1084,7 +1237,8 @@ function App() {
       )}
       <p className="staff-tip">
         名单: {staffFileName || '未导入'} | 管理人员 {managers.length} 人 | 工人 {workers.length} 人
-        {isDemoMode ? ' | 本站不读取本地文件或云端真实数据' : isCloudEnabled() ? ' | 云端同步已启用（免费 Supabase）' : ' | 当前仅本地缓存'}
+        {isDemoMode ? ' | 本站不读取本地文件或云端真实数据' : isCloudEnabled() ? ' | 云端同步已启用（自动检测更新）' : ' | 当前仅本地缓存'}
+        {!isDemoMode && isCloudEnabled() && lastSyncedAt ? ` | 已同步 ${lastSyncedAt}` : ''}
         {!isDemoMode && (isCloudEnabled()
           ? staffFileLocked ? ' | 本次会话已锁定名单文件' : ' | 名单从云端读取'
           : staffFileLocked ? ' | 已锁定（刷新保留；保存 Excel 后约 8 秒内自动更新）' : ' | 名单已缓存到本机浏览器（刷新保留）')}

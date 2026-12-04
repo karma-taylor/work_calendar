@@ -53,20 +53,47 @@ async function request(path, method, payload) {
   return result
 }
 
+function isValidWorkspacePayload(result) {
+  return (
+    Array.isArray(result?.projects) &&
+    Array.isArray(result?.staff?.managers) &&
+    Array.isArray(result?.staff?.workers) &&
+    typeof result?.capabilities?.canSchedule === 'boolean' &&
+    typeof result?.capabilities?.canManageRoster === 'boolean'
+  )
+}
+
+export function acceptCloudWorkspaceSnapshot(result) {
+  if (!isValidWorkspacePayload(result)) {
+    throw new Error('云端返回了无效的排班数据。')
+  }
+  projectsRevision = result.revision
+  staffRevision = result.staffRevision
+  capabilities = result.capabilities
+  return result
+}
+
 async function readState() {
   try {
     const result = await post('read', { scope: { full: true } })
-    if (!Array.isArray(result.projects) || !Array.isArray(result.staff?.managers) || !Array.isArray(result.staff?.workers) || typeof result.capabilities?.canSchedule !== 'boolean' || typeof result.capabilities?.canManageRoster !== 'boolean') {
-      throw new Error('云端返回了无效的排班数据。')
-    }
-    projectsRevision = result.revision
-    staffRevision = result.staffRevision
-    capabilities = result.capabilities
-    return result
+    return acceptCloudWorkspaceSnapshot(result)
   } catch (error) {
     resetCloudState()
     throw error
   }
+}
+
+/** 后台静默拉取最新云端快照，不修改当前内存 revision，失败也不清空本地状态。 */
+export async function pollWorkspaceFromCloud() {
+  const result = await post('read', { scope: { full: true } })
+  if (!isValidWorkspacePayload(result)) {
+    throw new Error('云端返回了无效的排班数据。')
+  }
+  return result
+}
+
+export function getCloudRevisions() {
+  return { projectsRevision, staffRevision }
 }
 
 function acceptRevision(result) {

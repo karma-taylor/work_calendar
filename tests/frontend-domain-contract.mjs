@@ -3,6 +3,8 @@ import XLSX from 'xlsx'
 import { parseSafeRosterWorkbook, validatePseudonymousRoster } from '../src/features/roster/rosterDomain.js'
 import { buildEditForm, materializeEditAssignments } from '../src/features/projects/projectDomain.js'
 import { buildSchedulePatches, requiresWholeProjectSave } from '../src/features/projects/schedulePatch.js'
+import { evaluateCloudSync } from '../src/features/calendar/cloudSync.js'
+import { buildMonthlyScheduleExportData, sanitizeExcelCell } from '../src/features/calendar/exportSchedule.js'
 import { parseEnterpriseWorkspace, parseRosterTsv, reportRowsToCsv } from '../src/lib/enterpriseDomain.js'
 
 const project = {
@@ -83,4 +85,94 @@ assert.throws(() => parseRosterTsv('员工编号\t化名\t工种ID\t班组ID\t�
 assert.equal(parseEnterpriseWorkspace({ orders: [], people: [], teams: [], trades: [], staffingRules: [], members: [], quarantine: [], changeRequests: [], capabilities: {} }).orders.length, 0)
 assert.ok(reportRowsToCsv([{ personId: 'staff-1', alias: '=SUM(1)', projectId: 'order-1', trade: '焊工', days: 2 }]).includes("'=SUM(1)"))
 
-console.log('frontend domain contract: 22 passed')
+// Cloud auto-sync decision tests
+const incomingWorkspace = {
+  revision: '2026-10-02T08:00:00.000Z',
+  staffRevision: '2026-10-01T08:00:00.000Z',
+  projects: [{ id: 'project-1', name: '更新后工单', startDate: '2026-10-01', endDate: '2026-10-03', assignments: [] }],
+  staff: { managers: [], workers: [] },
+  capabilities: { role: 'scheduler', canSchedule: true, canManageRoster: false, canViewMetrics: false },
+}
+assert.equal(
+  evaluateCloudSync({
+    currentRevisions: { projectsRevision: '2026-10-02T08:00:00.000Z', staffRevision: '2026-10-01T08:00:00.000Z' },
+    incoming: incomingWorkspace,
+    isEditing: false,
+  }).action,
+  'noop',
+)
+const appliedSync = evaluateCloudSync({
+  currentRevisions: { projectsRevision: '2026-10-01T08:00:00.000Z', staffRevision: '2026-10-01T08:00:00.000Z' },
+  incoming: incomingWorkspace,
+  isEditing: false,
+  selectedProjectId: 'project-1',
+})
+assert.equal(appliedSync.action, 'apply')
+assert.equal(appliedSync.nextSelectedProject.name, '更新后工单')
+assert.equal(appliedSync.selectedProjectDeleted, false)
+const deletedSync = evaluateCloudSync({
+  currentRevisions: { projectsRevision: '2026-10-01T08:00:00.000Z', staffRevision: '2026-10-01T08:00:00.000Z' },
+  incoming: incomingWorkspace,
+  isEditing: false,
+  selectedProjectId: 'removed-project',
+})
+assert.equal(deletedSync.action, 'apply')
+assert.equal(deletedSync.nextSelectedProject, null)
+assert.equal(deletedSync.selectedProjectDeleted, true)
+assert.equal(
+  evaluateCloudSync({
+    currentRevisions: { projectsRevision: '2026-10-01T08:00:00.000Z', staffRevision: '2026-10-01T08:00:00.000Z' },
+    incoming: incomingWorkspace,
+    isEditing: true,
+    selectedProjectId: 'project-1',
+  }).action,
+  'notify_conflict',
+)
+
+// Monthly Excel export data tests
+assert.equal(sanitizeExcelCell('=SUM(A1)'), "'=SUM(A1)")
+assert.equal(sanitizeExcelCell('正常工单'), '正常工单')
+const exportData = buildMonthlyScheduleExportData({
+  year: 2026,
+  month: 9, // October (0-indexed)
+  projects: [
+    {
+      id: 'proj-cross',
+      name: '=跨月检修工单',
+      startDate: '2026-09-29',
+      endDate: '2026-10-03',
+      assignments: [
+        { id: 's-m1', personId: 'staff-mgr-1', role: 'manager', trade: '', segmentStart: '2026-09-30', segmentEnd: '2026-10-02', note: '' },
+        { id: 's-w1', personId: 'staff-w-1', role: 'worker', trade: '电工', segmentStart: '2026-10-01', segmentEnd: '2026-10-03', note: '' },
+      ],
+    },
+    {
+      id: 'proj-outside',
+      name: '十一月工单',
+      startDate: '2026-11-01',
+      endDate: '2026-11-05',
+      assignments: [],
+    },
+  ],
+  managers: [{ id: 'staff-mgr-1', name: '青山', sourceSheet: 'CSI', tradeTag: '项目经理' }],
+  workers: [
+    { id: 'staff-w-1', name: '员工甲', sourceSheet: '科林', tradeTag: '电工' },
+    { id: 'staff-w-2', name: '员工乙', sourceSheet: '省建', tradeTag: '焊工' },
+  ],
+})
+assert.equal(exportData.fileName, '排班总表_2026-10_脱敏版.xlsx')
+assert.equal(exportData.projectCount, 1)
+assert.equal(exportData.summaryRows[1][1], "'=跨月检修工单")
+assert.equal(exportData.summaryRows[1][4], 3)
+assert.equal(exportData.matrixRows[0].length, 6 + 31)
+const workerMatrixRow = exportData.matrixRows.find((row) => row[1] === 'staff-w-1')
+assert.equal(workerMatrixRow[5], 3)
+assert.equal(workerMatrixRow[6], "'=跨月检修工单")
+assert.equal(workerMatrixRow[8], "'=跨月检修工单")
+assert.equal(workerMatrixRow[9], '')
+const exportWb = XLSX.utils.book_new()
+XLSX.utils.book_append_sheet(exportWb, XLSX.utils.aoa_to_sheet(exportData.summaryRows), '工单汇总')
+XLSX.utils.book_append_sheet(exportWb, XLSX.utils.aoa_to_sheet(exportData.matrixRows), '人员排班矩阵')
+assert.ok(XLSX.write(exportWb, { bookType: 'xlsx', type: 'buffer' }).length > 0)
+
+console.log('frontend domain contract: 35 passed')
